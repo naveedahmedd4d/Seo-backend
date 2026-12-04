@@ -229,27 +229,31 @@ def _facebook_setup_credentials_meta(db: Session, current_user: User) -> dict:
 
 
 def _instagram_setup_credentials_meta(db: Session, current_user: User) -> dict:
-    """Describe where Instagram Login Meta App ID/secret come from for this user."""
+    """Describe where Unified Login Meta App ID/secret/config_id come from."""
+    from app.config import settings
+    from app.services.social_platform_app_service import unpack_instagram_client_id
+
     if instagram_env_credentials_configured():
         return {
             "credentials_source": "environment",
             "credentials_editable": False,
             "can_clear_credentials": False,
             "client_id": None,
-            "reuses_facebook_credentials": False,
+            "config_id": settings.instagram_config_id,
         }
 
     user_app = get_user_platform_app(db, current_user.id, "instagram")
     if user_app:
+        app_id, config_id = unpack_instagram_client_id(user_app.client_id)
         return {
             "credentials_source": "user",
             "credentials_editable": True,
             "can_clear_credentials": True,
-            "client_id": user_app.client_id,
-            "reuses_facebook_credentials": False,
+            "client_id": app_id,
+            "config_id": config_id,
         }
 
-    # Same Meta app the user saved for Facebook Pages can drive Instagram Login.
+    # Meta App ID/secret from Facebook Pages can pair with a new config_id.
     facebook_app = get_user_platform_app(db, current_user.id, "facebook")
     if facebook_app:
         return {
@@ -257,7 +261,7 @@ def _instagram_setup_credentials_meta(db: Session, current_user: User) -> dict:
             "credentials_editable": True,
             "can_clear_credentials": False,
             "client_id": facebook_app.client_id,
-            "reuses_facebook_credentials": True,
+            "config_id": None,
         }
 
     return {
@@ -265,7 +269,7 @@ def _instagram_setup_credentials_meta(db: Session, current_user: User) -> dict:
         "credentials_editable": True,
         "can_clear_credentials": False,
         "client_id": None,
-        "reuses_facebook_credentials": False,
+        "config_id": None,
     }
 
 
@@ -1727,6 +1731,7 @@ async def instagram_setup(
         redirect_uri=get_instagram_redirect_uri(http_request),
         has_app_credentials=user_has_instagram_app(db, current_user.id),
         client_id=meta["client_id"],
+        config_id=meta.get("config_id"),
         developer_portal_url="https://developers.facebook.com/apps/",
         credentials_source=meta["credentials_source"],
         credentials_editable=meta["credentials_editable"],
@@ -1739,7 +1744,7 @@ async def delete_instagram_app_credentials(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Remove this account's saved Instagram Meta App ID/secret from social_platform_apps."""
+    """Remove this account's saved Instagram Unified Login credentials."""
     if instagram_env_credentials_configured():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1763,37 +1768,70 @@ async def instagram_connect(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    redirect_uri = get_instagram_redirect_uri(http_request)
+    from app.services.social_platform_app_service import pack_instagram_client_id
 
-    # Allow each user to save their own Meta app unless server env forces platform credentials.
-    if (
-        request.client_id
-        and request.client_secret
-        and not instagram_env_credentials_configured()
-    ):
+    redirect_uri = get_instagram_redirect_uri(http_request)
+    config_id = (request.config_id or "").strip() or None
+
+    # Persist Meta App ID + config_id unless server env forces platform credentials.
+    if not instagram_env_credentials_configured():
         try:
-            upsert_user_platform_app(
-                db,
-                current_user.id,
-                "instagram",
-                request.client_id,
-                request.client_secret,
-            )
+            if request.client_id and request.client_secret and config_id:
+                upsert_user_platform_app(
+                    db,
+                    current_user.id,
+                    "instagram",
+                    pack_instagram_client_id(request.client_id, config_id),
+                    request.client_secret,
+                )
+            elif config_id:
+                # Reuse Facebook Pages Meta secret, or attach config_id to an
+                # existing Instagram row that was saved without one.
+                facebook_app = get_user_platform_app(db, current_user.id, "facebook")
+                instagram_app = get_user_platform_app(db, current_user.id, "instagram")
+                if facebook_app and not instagram_app:
+                    from app.services.wordpress_service import decrypt_api_key
+
+                    upsert_user_platform_app(
+                        db,
+                        current_user.id,
+                        "instagram",
+                        pack_instagram_client_id(facebook_app.client_id, config_id),
+                        decrypt_api_key(facebook_app.client_secret),
+                    )
+                elif instagram_app:
+                    from app.services.wordpress_service import decrypt_api_key
+                    from app.services.social_platform_app_service import (
+                        unpack_instagram_client_id,
+                    )
+
+                    app_id, _stored = unpack_instagram_client_id(instagram_app.client_id)
+                    upsert_user_platform_app(
+                        db,
+                        current_user.id,
+                        "instagram",
+                        pack_instagram_client_id(app_id, config_id),
+                        decrypt_api_key(instagram_app.client_secret),
+                    )
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
             ) from exc
 
     credentials = get_instagram_app_credentials(
-        db, current_user.id, redirect_uri=redirect_uri
+        db,
+        current_user.id,
+        redirect_uri=redirect_uri,
+        config_id=config_id,
     )
     if not credentials:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                "Instagram is not configured. Enter your Meta App ID and App Secret "
-                "in the connect dialog, or ask an administrator to configure "
-                "INSTAGRAM_APP_ID / META_APP_ID."
+                "Instagram Unified Login is not configured. Enter Meta App ID, App Secret "
+                "(Settings → Basic), and the config_id from Instagram → API setup with "
+                "Unified login → Create configuration. Standalone Instagram Login is not "
+                "available for newer Meta apps."
             ),
         )
 

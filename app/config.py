@@ -102,10 +102,11 @@ class Settings(BaseSettings):
     linkedin_client_secret: Optional[str] = None
     meta_app_id: Optional[str] = None
     meta_app_secret: Optional[str] = None
-    # Instagram API with Instagram Login. These may differ from the Facebook
-    # Login credentials shown for the same Meta app.
+    # Instagram API with Unified Login (Meta App ID/secret + Login for Business config_id).
+    # Newer Meta apps cannot use standalone Instagram Login.
     instagram_app_id: Optional[str] = None
     instagram_app_secret: Optional[str] = None
+    instagram_config_id: Optional[str] = None
 
     # Google Search Console OAuth
     google_client_id: Optional[str] = None

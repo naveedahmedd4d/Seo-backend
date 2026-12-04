@@ -11,7 +11,7 @@ from app.services.social_platform_app_service import OAuthAppCredentials
 
 logger = logging.getLogger(__name__)
 
-GRAPH_VERSION = "v21.0"
+GRAPH_VERSION = "v26.0"
 GRAPH_BASE = f"https://graph.facebook.com/{GRAPH_VERSION}"
 META_AUTH_URL = f"https://www.facebook.com/{GRAPH_VERSION}/dialog/oauth"
 

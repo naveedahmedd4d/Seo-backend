@@ -9,7 +9,12 @@ from sqlalchemy.orm import Session
 
 from app.models.social_account import SocialAccount
 from app.services.http_ssl import httpx_verify
-from app.services.meta_graph_service import graph_get, graph_post
+from app.services.meta_graph_service import (
+    META_AUTH_URL,
+    exchange_code_for_user_token,
+    graph_get,
+    graph_post,
+)
 from app.services.social_account_service import (
     get_account_metadata,
     get_decrypted_access_token,
@@ -17,12 +22,17 @@ from app.services.social_account_service import (
     update_social_account_metadata,
     upsert_social_account_tokens,
 )
-from app.services.social_platform_app_service import OAuthAppCredentials, get_instagram_app_credentials
+from app.services.social_platform_app_service import (
+    InstagramOAuthCredentials,
+    OAuthAppCredentials,
+    get_instagram_app_credentials,
+)
 
 logger = logging.getLogger(__name__)
 
 INSTAGRAM_GRAPH_VERSION = "v26.0"
 INSTAGRAM_GRAPH_BASE = f"https://graph.instagram.com/{INSTAGRAM_GRAPH_VERSION}"
+# Legacy Instagram Login (unavailable for newer Meta apps).
 INSTAGRAM_AUTH_URL = "https://www.instagram.com/oauth/authorize"
 INSTAGRAM_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
 INSTAGRAM_LONG_LIVED_TOKEN_URL = "https://graph.instagram.com/access_token"
@@ -50,18 +60,23 @@ def _raise_instagram_error(response: httpx.Response, action: str) -> None:
     )
 
 
-def build_authorization_url(credentials: OAuthAppCredentials, state: str) -> str:
+def build_authorization_url(credentials: InstagramOAuthCredentials, state: str) -> str:
+    """Build Facebook Login for Business URL (Instagram API with Unified Login).
+
+    Newer Meta apps cannot use instagram.com/oauth/authorize. Unified Login uses
+    the Meta App ID + a Facebook Login for Business config_id.
+    """
     params = {
         "client_id": credentials.client_id,
+        "config_id": credentials.config_id,
         "redirect_uri": credentials.redirect_uri,
-        "scope": INSTAGRAM_SCOPES,
         "response_type": "code",
         "state": state,
-        # Keep the authorization experience on Instagram rather than falling
-        # back to Facebook Login.
-        "enable_fb_login": "0",
+        "display": "popup",
+        # Always show Instagram + Facebook login options.
+        "prompt": "login",
     }
-    return f"{INSTAGRAM_AUTH_URL}?{urlencode(params)}"
+    return f"{META_AUTH_URL}?{urlencode(params)}"
 
 
 async def exchange_code_for_instagram_token(
@@ -171,43 +186,60 @@ async def save_instagram_account_from_code(
     code: str,
     *,
     redirect_uri: Optional[str] = None,
+    config_id: Optional[str] = None,
 ) -> SocialAccount:
-    credentials = get_instagram_app_credentials(db, user_id, redirect_uri=redirect_uri)
-    if not credentials:
-        raise ValueError("Instagram connection is not configured. Contact your administrator.")
-
-    short_payload = await exchange_code_for_instagram_token(credentials, code)
-    short_token = short_payload.get("access_token")
-    if not short_token:
-        raise ValueError("Instagram did not return an access token.")
-
-    long_payload = await exchange_long_lived_instagram_token(credentials, str(short_token))
-    access_token = str(long_payload.get("access_token") or "")
-    if not access_token:
-        raise ValueError("Instagram did not return a long-lived access token.")
-
-    profile = await instagram_graph_get(
-        "me",
-        access_token,
-        params={"fields": "user_id,username,account_type"},
+    credentials = get_instagram_app_credentials(
+        db, user_id, redirect_uri=redirect_uri, config_id=config_id
     )
-    instagram_id = profile.get("user_id") or profile.get("id") or short_payload.get("user_id")
-    if not instagram_id:
-        raise ValueError("Instagram did not return an account ID.")
-    username = str(profile.get("username") or instagram_id)
-    instagram_id = str(instagram_id)
+    if not credentials:
+        raise ValueError(
+            "Instagram Unified Login is not configured. Enter Meta App ID, App Secret, "
+            "and the Facebook Login for Business config_id from Instagram → API setup "
+            "with Unified login."
+        )
 
-    metadata: dict[str, Any] = {
-        "instagram_accounts": [
+    # Unified Login returns a Business Integration System User access token via
+    # graph.facebook.com (Meta App ID/secret — not Instagram App ID).
+    token_payload = await exchange_code_for_user_token(credentials, code)
+    access_token = str(token_payload.get("access_token") or "")
+    if not access_token:
+        raise ValueError("Instagram Unified Login did not return an access token.")
+
+    accounts_payload = await graph_get(
+        "me/assigned_instagram_accounts",
+        access_token,
+        params={"fields": "id,username"},
+    )
+    rows = accounts_payload.get("data") if isinstance(accounts_payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(
+            "No Instagram professional accounts were shared. On the Meta dialog, select "
+            "your Instagram Business/Creator account and grant instagram_basic + "
+            "instagram_content_publish."
+        )
+
+    instagram_accounts: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        instagram_accounts.append(
             {
-                "id": instagram_id,
-                "username": username,
-                "account_type": profile.get("account_type"),
+                "id": str(row["id"]),
+                "username": str(row.get("username") or row["id"]),
             }
-        ],
-        "default_instagram_id": instagram_id,
-        "default_username": username,
-        "auth_method": "instagram_login",
+        )
+    if not instagram_accounts:
+        raise ValueError("Instagram returned no usable professional account IDs.")
+
+    default = instagram_accounts[0]
+    client_business = await graph_get("me", access_token, params={"fields": "client_business_id"})
+    metadata: dict[str, Any] = {
+        "instagram_accounts": instagram_accounts,
+        "default_instagram_id": default["id"],
+        "default_username": default["username"],
+        "auth_method": "unified_login",
+        "config_id": credentials.config_id,
+        "client_business_id": client_business.get("client_business_id"),
     }
 
     return upsert_social_account_tokens(
@@ -216,8 +248,8 @@ async def save_instagram_account_from_code(
         "instagram",
         access_token=access_token,
         refresh_token=None,
-        token_expires_at=_expires_at_from_seconds(long_payload.get("expires_in")),
-        account_label=f"@{username}",
+        token_expires_at=_expires_at_from_seconds(token_payload.get("expires_in")),
+        account_label=f"@{default['username']}",
         metadata=metadata,
     )
 
@@ -238,7 +270,7 @@ def _resolve_instagram_context(
         raise ValueError("Instagram account not found in connected account")
 
     # Preserve publishing for connections created by the older Facebook Page
-    # flow until those users reconnect through Instagram Login.
+    # flow until those users reconnect through Unified Login.
     legacy_page_token = match.get("page_access_token") or metadata.get(
         "default_page_access_token"
     )
@@ -250,11 +282,14 @@ def _resolve_instagram_context(
             "facebook",
         )
 
+    # Unified Login + Facebook Page-linked tokens publish via graph.facebook.com.
+    auth_method = str(metadata.get("auth_method") or "")
+    api_source = "facebook" if auth_method in {"unified_login", "facebook"} else "instagram"
     return (
         str(match["id"]),
         str(match.get("username") or match["id"]),
         account_access_token,
-        "instagram",
+        api_source,
     )
 
 
@@ -270,11 +305,14 @@ async def get_valid_instagram_context(
 
     metadata = get_account_metadata(account)
     access_token = get_decrypted_access_token(account)
-    is_instagram_login = metadata.get("auth_method") == "instagram_login"
+    auth_method = str(metadata.get("auth_method") or "")
+    is_instagram_login = auth_method == "instagram_login"
 
     expires_at = account.token_expires_at
     if expires_at and expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
+    # Unified Login uses Business Integration system-user tokens (managed via
+    # Meta's token APIs). Only legacy Instagram Login tokens refresh here.
     if is_instagram_login and expires_at and expires_at <= datetime.now(timezone.utc) + timedelta(days=7):
         refreshed = await refresh_long_lived_instagram_token(access_token)
         access_token = str(refreshed.get("access_token") or access_token)

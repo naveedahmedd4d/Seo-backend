@@ -32,6 +32,26 @@ class MastodonAppCredentials(OAuthAppCredentials):
     instance_url: str
 
 
+@dataclass(frozen=True)
+class InstagramOAuthCredentials(OAuthAppCredentials):
+    """Meta App credentials plus Facebook Login for Business config_id (Unified Login)."""
+
+    config_id: str
+
+
+def pack_instagram_client_id(app_id: str, config_id: str) -> str:
+    """Persist Meta App ID + Unified Login config_id in social_platform_apps.client_id."""
+    return f"{app_id.strip()}#{config_id.strip()}"
+
+
+def unpack_instagram_client_id(raw: str) -> tuple[str, Optional[str]]:
+    value = (raw or "").strip()
+    if "#" in value:
+        app_id, config_id = value.split("#", 1)
+        return app_id.strip(), (config_id.strip() or None)
+    return value, None
+
+
 def get_platform_redirect_uri(platform: str, request: Optional["Request"] = None) -> str:
     return build_oauth_redirect_uri(platform, request)
 
@@ -161,7 +181,12 @@ def upsert_user_platform_app(
         validation_error = validate_x_app_credentials(client_id, client_secret)
     elif platform in {"blogger", "gsc", "tumblr", "wordpress_com"}:
         validation_error = validate_oauth_app_credentials(client_id, client_secret)
-    elif platform in {"reddit", "facebook", "instagram"}:
+    elif platform == "instagram":
+        # client_id may be packed as "app_id#config_id" for Unified Login —
+        # validate the raw Meta App ID so placeholders still fail.
+        app_id, _config = unpack_instagram_client_id(client_id)
+        validation_error = validate_oauth_app_credentials(app_id, client_secret)
+    elif platform in {"reddit", "facebook"}:
         validation_error = validate_oauth_app_credentials(client_id, client_secret)
     elif platform == "mastodon":
         validation_error = validate_mastodon_app_credentials(
@@ -429,57 +454,64 @@ def get_instagram_app_credentials(
     user_id: int,
     *,
     redirect_uri: Optional[str] = None,
-) -> Optional[OAuthAppCredentials]:
-    """Resolve Meta app credentials for Instagram Login OAuth.
+    config_id: Optional[str] = None,
+) -> Optional[InstagramOAuthCredentials]:
+    """Resolve credentials for Instagram API with Unified Login.
 
-    Order: matched INSTAGRAM_* env → matched META_* env → this user's Instagram
-    app → this user's Facebook Meta app (same Meta app often powers both).
-
-    Do not fall back to another tenant's Meta app (same rule as Facebook).
+    Newer Meta apps cannot use Instagram Login. Unified Login uses the Meta/Facebook
+    App ID + App Secret (Settings → Basic) plus a Facebook Login for Business
+    ``config_id`` from Instagram → API setup with Unified login.
     """
     from app.config import settings
 
     resolved_redirect_uri = redirect_uri or get_instagram_redirect_uri()
+    override_config = (config_id or "").strip() or None
+
     if settings.instagram_app_id and settings.instagram_app_secret:
-        return OAuthAppCredentials(
+        env_config = settings.instagram_config_id or override_config
+        if not env_config:
+            return None
+        return InstagramOAuthCredentials(
             client_id=settings.instagram_app_id.strip(),
             client_secret=settings.instagram_app_secret.strip(),
             redirect_uri=resolved_redirect_uri,
-        )
-    if settings.meta_app_id and settings.meta_app_secret:
-        return OAuthAppCredentials(
-            client_id=settings.meta_app_id.strip(),
-            client_secret=settings.meta_app_secret.strip(),
-            redirect_uri=resolved_redirect_uri,
+            config_id=str(env_config).strip(),
         )
 
     user_row = get_user_platform_app(db, user_id, "instagram")
     if user_row:
-        return OAuthAppCredentials(
-            client_id=user_row.client_id,
+        app_id, stored_config = unpack_instagram_client_id(user_row.client_id)
+        resolved_config = override_config or stored_config
+        if not resolved_config:
+            return None
+        return InstagramOAuthCredentials(
+            client_id=app_id,
             client_secret=decrypt_api_key(user_row.client_secret),
             redirect_uri=resolved_redirect_uri,
+            config_id=resolved_config,
         )
 
-    # Reuse Meta keys the user already saved for Facebook Pages.
+    # Same Meta App ID/secret already saved for Facebook Pages can drive Unified Login.
     facebook_row = get_user_platform_app(db, user_id, "facebook")
-    if facebook_row:
-        return OAuthAppCredentials(
+    if facebook_row and override_config:
+        return InstagramOAuthCredentials(
             client_id=facebook_row.client_id,
             client_secret=decrypt_api_key(facebook_row.client_secret),
             redirect_uri=resolved_redirect_uri,
+            config_id=override_config,
         )
 
     return None
 
 
 def instagram_env_credentials_configured() -> bool:
-    """True when a matched INSTAGRAM_* or META_* env pair is configured."""
+    """True when env Meta App ID/secret + Unified Login config_id are set."""
     from app.config import settings
 
     return bool(
-        (settings.instagram_app_id and settings.instagram_app_secret)
-        or (settings.meta_app_id and settings.meta_app_secret)
+        settings.instagram_app_id
+        and settings.instagram_app_secret
+        and settings.instagram_config_id
     )
 
 

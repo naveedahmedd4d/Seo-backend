@@ -57,6 +57,8 @@ class OAuthSetupResponse(BaseModel):
     credentials_source: Optional[str] = None  # environment | platform_shared | user
     credentials_editable: bool = False
     can_clear_credentials: bool = False
+    # Instagram Unified Login: Facebook Login for Business configuration id.
+    config_id: Optional[str] = None
 
 
 class OAuthConnectRequest(BaseModel):
@@ -72,10 +74,11 @@ class FacebookConnectRequest(BaseModel):
 
 
 class InstagramConnectRequest(BaseModel):
-    """Optional BYO Meta app credentials for Instagram Login (same pattern as Facebook)."""
+    """BYO Meta App ID/secret + Facebook Login for Business config_id (Unified Login)."""
 
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
+    config_id: Optional[str] = None
 
 
 class MetaAdminSetupResponse(BaseModel):

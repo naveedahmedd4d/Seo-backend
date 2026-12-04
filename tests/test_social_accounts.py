@@ -355,11 +355,12 @@ def test_instagram_setup_returns_redirect_uri(client, auth_headers):
     assert "/api/social-accounts/instagram/callback" in response.json()["redirect_uri"]
 
 
-def test_instagram_connect_redirects_to_official_instagram_oauth(
+def test_instagram_connect_redirects_to_unified_login_oauth(
     client, auth_headers, monkeypatch
 ):
-    monkeypatch.setattr("app.config.settings.instagram_app_id", "instagram-app")
-    monkeypatch.setattr("app.config.settings.instagram_app_secret", "instagram-secret")
+    monkeypatch.setattr("app.config.settings.instagram_app_id", "meta-app")
+    monkeypatch.setattr("app.config.settings.instagram_app_secret", "meta-secret")
+    monkeypatch.setattr("app.config.settings.instagram_config_id", "config-abc")
 
     response = client.post(
         "/api/social-accounts/instagram/connect",
@@ -369,12 +370,11 @@ def test_instagram_connect_redirects_to_official_instagram_oauth(
 
     assert response.status_code == 200
     authorization_url = response.json()["authorization_url"]
-    assert authorization_url.startswith("https://www.instagram.com/oauth/authorize?")
-    assert "client_id=instagram-app" in authorization_url
-    assert "instagram_business_basic" in authorization_url
-    assert "instagram_business_content_publish" in authorization_url
-    assert "enable_fb_login=0" in authorization_url
-    assert "instagram-secret" not in authorization_url
+    assert "facebook.com" in authorization_url
+    assert "/dialog/oauth" in authorization_url
+    assert "client_id=meta-app" in authorization_url
+    assert "config_id=config-abc" in authorization_url
+    assert "meta-secret" not in authorization_url
 
 
 def test_instagram_connect_requires_platform_configuration(
@@ -382,6 +382,7 @@ def test_instagram_connect_requires_platform_configuration(
 ):
     monkeypatch.setattr("app.config.settings.instagram_app_id", None)
     monkeypatch.setattr("app.config.settings.instagram_app_secret", None)
+    monkeypatch.setattr("app.config.settings.instagram_config_id", None)
     monkeypatch.setattr("app.config.settings.meta_app_id", None)
     monkeypatch.setattr("app.config.settings.meta_app_secret", None)
     monkeypatch.setattr("app.config.settings.platform_owner_email", None)
@@ -393,12 +394,13 @@ def test_instagram_connect_requires_platform_configuration(
     )
 
     assert response.status_code == 400
-    assert "Enter your Meta App ID" in response.json()["detail"]
+    assert "Unified Login" in response.json()["detail"]
 
 
 def test_instagram_connect_accepts_byo_credentials(client, auth_headers, monkeypatch):
     monkeypatch.setattr("app.config.settings.instagram_app_id", None)
     monkeypatch.setattr("app.config.settings.instagram_app_secret", None)
+    monkeypatch.setattr("app.config.settings.instagram_config_id", None)
     monkeypatch.setattr("app.config.settings.meta_app_id", None)
     monkeypatch.setattr("app.config.settings.meta_app_secret", None)
     monkeypatch.setattr("app.config.settings.platform_owner_email", None)
@@ -406,13 +408,19 @@ def test_instagram_connect_accepts_byo_credentials(client, auth_headers, monkeyp
     response = client.post(
         "/api/social-accounts/instagram/connect",
         headers=auth_headers,
-        json={"client_id": "ig-byo-app", "client_secret": "ig-byo-secret-value"},
+        json={
+            "client_id": "ig-byo-app",
+            "client_secret": "ig-byo-secret-value",
+            "config_id": "config-byo",
+        },
     )
 
     assert response.status_code == 200
     authorization_url = response.json()["authorization_url"]
-    assert authorization_url.startswith("https://www.instagram.com/oauth/authorize?")
+    assert "facebook.com" in authorization_url
+    assert "/dialog/oauth" in authorization_url
     assert "client_id=ig-byo-app" in authorization_url
+    assert "config_id=config-byo" in authorization_url
     assert "ig-byo-secret-value" not in authorization_url
 
 
@@ -463,42 +471,41 @@ def test_instagram_oauth_code_creates_publish_ready_account(
         get_account_metadata,
         get_decrypted_access_token,
     )
-    from app.services.social_platform_app_service import OAuthAppCredentials
+    from app.services.social_platform_app_service import InstagramOAuthCredentials
 
     user = db_session.query(User).filter(User.email == "social@test.com").one()
-    credentials = OAuthAppCredentials(
-        client_id="instagram-app",
-        client_secret="instagram-secret",
+    credentials = InstagramOAuthCredentials(
+        client_id="meta-app",
+        client_secret="meta-secret",
         redirect_uri="https://api.example.com/api/social-accounts/instagram/callback",
+        config_id="config-123",
     )
 
-    async def fake_short_token(_credentials, _code):
-        return {"access_token": "short-token", "user_id": "ig-1"}
+    async def fake_token_exchange(_credentials, _code):
+        return {"access_token": "suat-token", "expires_in": 5_184_000}
 
-    async def fake_long_token(_credentials, _short_token):
-        return {"access_token": "long-token", "expires_in": 5_184_000}
-
-    async def fake_profile(_path, _token, *, params=None):
-        return {
-            "user_id": "ig-1",
-            "username": "trendify.press",
-            "account_type": "BUSINESS",
-        }
+    async def fake_graph_get(path, _token, *, params=None):
+        if path == "me/assigned_instagram_accounts":
+            return {
+                "data": [
+                    {"id": "ig-1", "username": "trendify.press"},
+                ]
+            }
+        if path == "me":
+            return {"client_business_id": "biz-1"}
+        return {}
 
     monkeypatch.setattr(
         "app.services.instagram_service.get_instagram_app_credentials",
         lambda *_args, **_kwargs: credentials,
     )
     monkeypatch.setattr(
-        "app.services.instagram_service.exchange_code_for_instagram_token",
-        fake_short_token,
+        "app.services.instagram_service.exchange_code_for_user_token",
+        fake_token_exchange,
     )
     monkeypatch.setattr(
-        "app.services.instagram_service.exchange_long_lived_instagram_token",
-        fake_long_token,
-    )
-    monkeypatch.setattr(
-        "app.services.instagram_service.instagram_graph_get", fake_profile
+        "app.services.instagram_service.graph_get",
+        fake_graph_get,
     )
 
     account = asyncio.run(
@@ -507,14 +514,16 @@ def test_instagram_oauth_code_creates_publish_ready_account(
             user.id,
             "authorization-code",
             redirect_uri=credentials.redirect_uri,
+            config_id=credentials.config_id,
         )
     )
 
     metadata = get_account_metadata(account)
     assert account.account_label == "@trendify.press"
-    assert get_decrypted_access_token(account) == "long-token"
-    assert metadata["auth_method"] == "instagram_login"
+    assert get_decrypted_access_token(account) == "suat-token"
+    assert metadata["auth_method"] == "unified_login"
     assert metadata["default_instagram_id"] == "ig-1"
+    assert metadata["config_id"] == "config-123"
 
 
 def test_reddit_connect_rejects_placeholder(client, auth_headers):

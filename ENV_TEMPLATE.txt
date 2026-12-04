@@ -84,8 +84,10 @@ INFOGRAPHIC_BRAND_COLOR=#2563eb
 # Instagram API with Instagram Login. Configure the callback under Instagram
 # > API setup with Instagram login. If omitted, META_APP_ID/META_APP_SECRET are
 # used as a fallback when the same credentials apply to both products.
+# Instagram Unified Login (Meta App ID/secret + Facebook Login for Business config_id)
 # INSTAGRAM_APP_ID=
 # INSTAGRAM_APP_SECRET=
+# INSTAGRAM_CONFIG_ID=
 # INSTAGRAM_REDIRECT_URI=https://seo-backend-xgzu.onrender.com/api/social-accounts/instagram/callback
 
 # Google Search Console OAuth — platform-wide client (optional).
