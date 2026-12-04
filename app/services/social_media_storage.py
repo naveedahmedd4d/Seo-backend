@@ -11,12 +11,16 @@ from app.services.public_url import resolve_public_base_url
 UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent / "uploads" / "social"
 
 
-def save_png_base64(image_base64: str) -> str:
-    """Decode base64 PNG, save to disk, return filename."""
+def _decode_image_bytes(image_base64: str) -> bytes:
     raw = image_base64.strip()
     if raw.startswith("data:"):
         raw = raw.split(",", 1)[-1]
-    binary = base64.b64decode(raw)
+    return base64.b64decode(raw)
+
+
+def save_png_base64(image_base64: str) -> str:
+    """Decode base64 PNG, save to disk, return filename."""
+    binary = _decode_image_bytes(image_base64)
     if not binary.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("Only PNG images are supported for social post upload")
 
@@ -24,6 +28,32 @@ def save_png_base64(image_base64: str) -> str:
     filename = f"{uuid.uuid4().hex}.png"
     path = UPLOAD_DIR / filename
     path.write_bytes(binary)
+    return filename
+
+
+def save_image_base64(image_base64: str) -> str:
+    """Accept PNG/JPEG/WebP/GIF, normalize to PNG on disk, return filename."""
+    binary = _decode_image_bytes(image_base64)
+    if binary.startswith(b"\x89PNG\r\n\x1a\n"):
+        png_bytes = binary
+    else:
+        from io import BytesIO
+
+        from PIL import Image
+
+        try:
+            image = Image.open(BytesIO(binary))
+            if image.mode not in ("RGB", "RGBA"):
+                image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+            buffer = BytesIO()
+            image.save(buffer, format="PNG")
+            png_bytes = buffer.getvalue()
+        except Exception as exc:
+            raise ValueError("Upload a PNG, JPEG, WebP, or GIF image") from exc
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}.png"
+    (UPLOAD_DIR / filename).write_bytes(png_bytes)
     return filename
 
 

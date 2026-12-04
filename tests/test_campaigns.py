@@ -480,6 +480,65 @@ def test_public_lead_page_and_submit(client, db_session):
     assert client.get("/api/campaigns/public/lead-page/abc123").status_code == 404
 
 
+def test_set_slot_media_from_upload_and_library(client, db_session, tmp_path):
+    headers = _auth_headers(client, email="media@test.com")
+    user = db_session.query(User).filter(User.email == "media@test.com").one()
+    campaign = SocialCampaign(
+        user_id=user.id,
+        name="Media",
+        goal="followers",
+        platforms=["facebook"],
+        start_date=date(2027, 1, 4),
+        end_date=date(2027, 1, 10),
+        timezone="UTC",
+        posts_per_week=1,
+        posting_times=["09:00"],
+        status="running",
+        require_review=False,
+    )
+    db_session.add(campaign)
+    db_session.commit()
+    slot = CampaignSlot(
+        campaign_id=campaign.id,
+        user_id=user.id,
+        scheduled_at=NOW + timedelta(hours=2),
+        platforms=["facebook"],
+        format="graphic",
+        stage="awareness",
+        topic="Topic",
+        caption="Caption",
+        slides=[{"headline": "H", "body": "B"}],
+        media=["old.png"],
+        status="ready",
+    )
+    db_session.add(slot)
+    db_session.commit()
+
+    with patch("app.services.social_media_storage.UPLOAD_DIR", tmp_path):
+        uploaded = client.post(
+            f"/api/campaigns/slots/{slot.id}/media",
+            json={"images_base64": [MINIMAL_PNG_B64]},
+            headers=headers,
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        body = uploaded.json()
+        assert body["status"] == "ready"
+        assert body["media_urls"]
+        filename = body["media_urls"][0].rsplit("/", 1)[-1]
+
+        library = client.get("/api/campaigns/media-library", headers=headers)
+        assert library.status_code == 200
+        assert any(item["filename"] == filename for item in library.json()["items"])
+
+        picked = client.post(
+            f"/api/campaigns/slots/{slot.id}/media",
+            json={"filenames": [filename]},
+            headers=headers,
+        )
+        assert picked.status_code == 200
+        assert picked.json()["media_urls"]
+
+
 def test_regenerate_graphic_keeps_copy_and_unlocks_published(db_session, tmp_path):
     import asyncio
 

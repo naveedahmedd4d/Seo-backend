@@ -25,10 +25,12 @@ from app.schemas.social_campaign import (
     CampaignUpdate,
     LeadListResponse,
     LeadResponse,
+    MediaLibraryResponse,
     PublicLeadPage,
     PublicLeadSubmit,
     RegenerateRequest,
     SlotCreate,
+    SlotMediaRequest,
     SlotResponse,
     SlotUpdate,
 )
@@ -220,6 +222,17 @@ async def analyze_brand(
     return CampaignAnalyzeResponse(**result)
 
 
+@router.get("/media-library", response_model=MediaLibraryResponse)
+def media_library(
+    limit: int = 40,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Recent graphics from social history and campaign posts for this account."""
+    capped = max(1, min(int(limit or 40), 100))
+    return MediaLibraryResponse(items=svc.list_media_library(db, current_user.id, limit=capped))
+
+
 @router.get("/{campaign_id}", response_model=CampaignDetail)
 def get_campaign(campaign_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     return _detail(db, _load_campaign(db, current_user, campaign_id))
@@ -336,6 +349,27 @@ async def regenerate_slot_graphic(
     slot = _load_slot(db, current_user, slot_id)
     try:
         await svc.regenerate_slot_graphic(db, slot)
+    except svc.CampaignError as exc:
+        raise _bad_request(exc) from exc
+    return _slot_response(slot)
+
+
+@router.post("/slots/{slot_id}/media", response_model=SlotResponse)
+def set_slot_media(
+    slot_id: int,
+    payload: SlotMediaRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Replace slot graphics with uploaded images or library filenames."""
+    slot = _load_slot(db, current_user, slot_id)
+    try:
+        svc.set_slot_media(
+            db,
+            slot,
+            images_base64=payload.images_base64,
+            filenames=payload.filenames,
+        )
     except svc.CampaignError as exc:
         raise _bad_request(exc) from exc
     return _slot_response(slot)

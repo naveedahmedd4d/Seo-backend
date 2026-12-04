@@ -850,6 +850,124 @@ async def regenerate_slot_graphic(db: Session, slot: CampaignSlot) -> CampaignSl
     return slot
 
 
+def _finalize_manual_media_status(slot: CampaignSlot, *, was_published: bool) -> None:
+    campaign = slot.campaign
+    slot.error_message = None
+    slot.status = "needs_review" if (was_published or campaign.require_review) else "ready"
+
+
+def set_slot_media(
+    db: Session,
+    slot: CampaignSlot,
+    *,
+    images_base64: Optional[list[str]] = None,
+    filenames: Optional[list[str]] = None,
+) -> CampaignSlot:
+    """Replace slot graphics from uploads and/or library filenames."""
+    from app.services.social_media_storage import resolve_media_path, save_image_base64
+
+    if slot.status in ("generating", "publishing", "skipped"):
+        raise CampaignError(f"A {slot.status} post cannot change its graphic")
+
+    uploads = [str(item).strip() for item in (images_base64 or []) if str(item).strip()]
+    picks = [str(item).strip() for item in (filenames or []) if str(item).strip()]
+    if not uploads and not picks:
+        raise CampaignError("Upload an image or pick one from the library")
+    if len(uploads) + len(picks) > 10:
+        raise CampaignError("A post can have at most 10 images")
+
+    media: list[str] = []
+    for raw in uploads:
+        try:
+            media.append(save_image_base64(raw))
+        except ValueError as exc:
+            raise CampaignError(str(exc)) from exc
+    for name in picks:
+        try:
+            path = resolve_media_path(name)
+        except FileNotFoundError as exc:
+            raise CampaignError(f"Library image not found: {name}") from exc
+        media.append(path.name)
+
+    was_published = slot.status == "published"
+    slot.media = media
+    _finalize_manual_media_status(slot, was_published=was_published)
+    db.commit()
+    db.refresh(slot)
+    return slot
+
+
+def list_media_library(db: Session, user_id: int, *, limit: int = 40) -> list[dict[str, Any]]:
+    """Recent social PNGs from post history and campaign slots for this user."""
+    from app.services.social_media_storage import public_image_url, resolve_media_path
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    history_rows = (
+        db.query(SocialPostHistory)
+        .filter(
+            SocialPostHistory.user_id == user_id,
+            SocialPostHistory.media_filename.isnot(None),
+        )
+        .order_by(SocialPostHistory.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    for row in history_rows:
+        filename = (row.media_filename or "").strip()
+        if not filename or filename in seen:
+            continue
+        try:
+            resolve_media_path(filename)
+        except FileNotFoundError:
+            continue
+        seen.add(filename)
+        items.append(
+            {
+                "filename": filename,
+                "url": public_image_url(filename),
+                "label": (row.headline or row.query or "Social post")[:120],
+                "source": "social_history",
+                "created_at": row.created_at,
+            }
+        )
+
+    slot_rows = (
+        db.query(CampaignSlot)
+        .filter(CampaignSlot.user_id == user_id, CampaignSlot.media.isnot(None))
+        .order_by(CampaignSlot.updated_at.desc())
+        .limit(limit)
+        .all()
+    )
+    for slot in slot_rows:
+        for filename in slot.media or []:
+            name = str(filename).strip()
+            if not name or name in seen:
+                continue
+            try:
+                resolve_media_path(name)
+            except FileNotFoundError:
+                continue
+            seen.add(name)
+            items.append(
+                {
+                    "filename": name,
+                    "url": public_image_url(name),
+                    "label": (slot.topic or slot.hook or f"Campaign post #{slot.id}")[:120],
+                    "source": "campaign",
+                    "created_at": slot.updated_at or slot.created_at,
+                }
+            )
+            if len(items) >= limit:
+                break
+        if len(items) >= limit:
+            break
+
+    items.sort(key=lambda row: row.get("created_at") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return items[:limit]
+
+
 def approve_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
     if slot.status != "needs_review":
         raise CampaignError("Only posts waiting for review can be approved")

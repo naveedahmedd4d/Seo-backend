@@ -110,6 +110,25 @@ class RegenerateRequest(BaseModel):
     slot_ids: Optional[list[int]] = None
 
 
+class SlotMediaRequest(BaseModel):
+    """Attach graphics by uploading base64 images and/or picking library filenames."""
+
+    images_base64: Optional[list[str]] = Field(default=None, max_length=10)
+    filenames: Optional[list[str]] = Field(default=None, max_length=10)
+
+
+class MediaLibraryItem(BaseModel):
+    filename: str
+    url: str
+    label: str
+    source: Literal["social_history", "campaign"]
+    created_at: Optional[datetime] = None
+
+
+class MediaLibraryResponse(BaseModel):
+    items: list[MediaLibraryItem]
+
+
 class SlotResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
