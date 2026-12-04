@@ -15,6 +15,8 @@ from app.database import get_db
 from app.models.social_campaign import CampaignLead, CampaignSlot, SocialCampaign
 from app.models.user import User
 from app.schemas.social_campaign import (
+    CampaignAnalyzeRequest,
+    CampaignAnalyzeResponse,
     CampaignCreate,
     CampaignCronResponse,
     CampaignDetail,
@@ -199,6 +201,25 @@ async def create_campaign(
     return _detail(db, campaign)
 
 
+@router.post("/analyze-brand", response_model=CampaignAnalyzeResponse)
+async def analyze_brand(
+    payload: CampaignAnalyzeRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Fetch website + Facebook Page signals and draft campaign brief fields."""
+    try:
+        result = await svc.analyze_brand_sources(
+            db,
+            current_user,
+            website_url=payload.website_url,
+            facebook_page_id=payload.facebook_page_id,
+        )
+    except svc.CampaignError as exc:
+        raise _bad_request(exc) from exc
+    return CampaignAnalyzeResponse(**result)
+
+
 @router.get("/{campaign_id}", response_model=CampaignDetail)
 def get_campaign(campaign_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     return _detail(db, _load_campaign(db, current_user, campaign_id))
@@ -304,6 +325,19 @@ async def generate_slot(slot_id: int, db: Session = Depends(get_db), current_use
     slot.media = None
     db.commit()
     await svc.prepare_slot(db, slot)
+    return _slot_response(slot)
+
+
+@router.post("/slots/{slot_id}/regenerate-graphic", response_model=SlotResponse)
+async def regenerate_slot_graphic(
+    slot_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    """Re-render images from current slide text without rewriting caption/copy."""
+    slot = _load_slot(db, current_user, slot_id)
+    try:
+        await svc.regenerate_slot_graphic(db, slot)
+    except svc.CampaignError as exc:
+        raise _bad_request(exc) from exc
     return _slot_response(slot)
 
 

@@ -201,6 +201,60 @@ def test_create_campaign_builds_strategy_and_dated_schedule(client, db_session):
     assert paused.json()["status"] == "paused"
 
 
+def test_analyze_brand_from_website_drafts_brief(client):
+    headers = _auth_headers(client)
+    website = {
+        "fetch_status": "ok",
+        "final_url": "https://acme.test",
+        "title": "Acme Dental",
+        "meta_description": "Whitening and braces for busy professionals in Lahore.",
+        "h1": ["Smile with confidence"],
+        "word_count": 420,
+    }
+    llm = (
+        '{"name_suggestion":"Acme Dental spring","brief":"Acme helps Lahore professionals '
+        'with whitening and braces.","offer":"Free consult","audience":"Young professionals",'
+        '"brand_voice":"Warm and expert","cta_url":"https://acme.test/book"}'
+    )
+    with patch(
+        "app.services.page_fetch_service.fetch_page_signals",
+        new_callable=AsyncMock,
+        return_value=website,
+    ), patch("app.services.openrouter_service.has_usable_llm_key", return_value=True), patch(
+        "app.services.openrouter_service.generate_content",
+        new_callable=AsyncMock,
+        return_value=llm,
+    ):
+        res = client.post(
+            "/api/campaigns/analyze-brand",
+            json={"website_url": "acme.test"},
+            headers=headers,
+        )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["website"]["title"] == "Acme Dental"
+    assert "Whitening" in body["source_context"]
+    assert body["draft"]["name_suggestion"] == "Acme Dental spring"
+    assert body["draft"]["cta_url"] == "https://acme.test/book"
+
+
+def test_create_campaign_stores_source_context_in_strategy(client):
+    headers = _auth_headers(client)
+    with patch("app.services.openrouter_service.has_usable_llm_key", return_value=False):
+        res = client.post(
+            "/api/campaigns",
+            json=_create_payload(
+                website_url="https://acme.test",
+                source_context="Website\n- Title: Acme Dental",
+            ),
+            headers=headers,
+        )
+    assert res.status_code == 201, res.text
+    sources = res.json()["strategy"]["sources"]
+    assert sources["website_url"] == "https://acme.test"
+    assert "Acme Dental" in sources["context"]
+
+
 def test_create_campaign_rejects_bad_dates(client):
     headers = _auth_headers(client)
     res = client.post(
@@ -424,6 +478,86 @@ def test_public_lead_page_and_submit(client, db_session):
     campaign.lead_page = {"enabled": False}
     db_session.commit()
     assert client.get("/api/campaigns/public/lead-page/abc123").status_code == 404
+
+
+def test_regenerate_graphic_keeps_copy_and_unlocks_published(db_session, tmp_path):
+    import asyncio
+
+    _user, _campaign, slot = _seed_campaign(db_session, require_review=False)
+    slot.caption = "Keep this caption"
+    slot.hashtags = ["websites"]
+    slot.slides = [{"headline": "5 seconds", "body": "Make them count"}]
+    slot.media = ["old.png"]
+    slot.status = "published"
+    slot.error_message = "instagram: Instagram is not connected."
+    db_session.commit()
+
+    with patch(
+        "app.services.campaign_service._render_slide_png",
+        new_callable=AsyncMock,
+        return_value=MINIMAL_PNG_B64,
+    ), patch("app.services.social_media_storage.UPLOAD_DIR", tmp_path), patch(
+        "app.services.openrouter_service.has_usable_llm_key", return_value=False
+    ):
+        updated = asyncio.run(svc.regenerate_slot_graphic(db_session, slot))
+
+    # Always needs_review after a published regenerate so cron won't double-post.
+    assert updated.status == "needs_review"
+    assert updated.caption == "Keep this caption"
+    assert updated.slides == [{"headline": "5 seconds", "body": "Make them count"}]
+    assert updated.hashtags == ["websites"]
+    assert updated.media and updated.media != ["old.png"]
+    assert updated.error_message is None
+
+
+def test_regenerate_graphic_endpoint(client, db_session, tmp_path):
+    headers = _auth_headers(client, email="graphic@test.com")
+    user = db_session.query(User).filter(User.email == "graphic@test.com").one()
+    campaign = SocialCampaign(
+        user_id=user.id,
+        name="Graphic",
+        goal="followers",
+        platforms=["facebook"],
+        start_date=date(2027, 1, 4),
+        end_date=date(2027, 1, 10),
+        timezone="UTC",
+        posts_per_week=1,
+        posting_times=["09:00"],
+        status="running",
+        require_review=False,
+    )
+    db_session.add(campaign)
+    db_session.commit()
+    slot = CampaignSlot(
+        campaign_id=campaign.id,
+        user_id=user.id,
+        scheduled_at=NOW + timedelta(hours=2),
+        platforms=["facebook"],
+        format="graphic",
+        stage="awareness",
+        topic="Topic",
+        caption="Caption",
+        slides=[{"headline": "H", "body": "B"}],
+        media=["old.png"],
+        status="ready",
+    )
+    db_session.add(slot)
+    db_session.commit()
+
+    with patch(
+        "app.services.campaign_service._render_slide_png",
+        new_callable=AsyncMock,
+        return_value=MINIMAL_PNG_B64,
+    ), patch("app.services.social_media_storage.UPLOAD_DIR", tmp_path), patch(
+        "app.services.openrouter_service.has_usable_llm_key", return_value=False
+    ):
+        response = client.post(f"/api/campaigns/slots/{slot.id}/regenerate-graphic", headers=headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["caption"] == "Caption"
+    assert body["media_urls"]
 
 
 def test_cron_endpoint_requires_secret(client):

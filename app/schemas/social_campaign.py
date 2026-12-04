@@ -11,6 +11,28 @@ Format = Literal["graphic", "carousel"]
 Platform = Literal["facebook", "instagram"]
 
 
+class CampaignAnalyzeRequest(BaseModel):
+    website_url: Optional[str] = Field(default=None, max_length=1024)
+    facebook_page_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class CampaignAnalyzeDraft(BaseModel):
+    name_suggestion: Optional[str] = None
+    brief: Optional[str] = None
+    offer: Optional[str] = None
+    audience: Optional[str] = None
+    brand_voice: Optional[str] = None
+    cta_url: Optional[str] = None
+
+
+class CampaignAnalyzeResponse(BaseModel):
+    website: Optional[dict[str, Any]] = None
+    facebook: Optional[dict[str, Any]] = None
+    draft: CampaignAnalyzeDraft
+    source_context: str = ""
+    warnings: list[str] = Field(default_factory=list)
+
+
 class CampaignCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     goal: Goal = "followers"
@@ -19,6 +41,9 @@ class CampaignCreate(BaseModel):
     audience: Optional[str] = Field(default=None, max_length=2000)
     brand_voice: Optional[str] = Field(default=None, max_length=255)
     cta_url: Optional[str] = Field(default=None, max_length=1024)
+    website_url: Optional[str] = Field(default=None, max_length=1024)
+    facebook_page_id: Optional[str] = Field(default=None, max_length=64)
+    source_context: Optional[str] = Field(default=None, max_length=12000)
     platforms: list[Platform] = Field(default_factory=lambda: ["facebook", "instagram"])
     start_date: date
     end_date: date

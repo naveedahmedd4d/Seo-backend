@@ -65,6 +65,7 @@ class CampaignBrief:
     audience: str = ""
     brand_voice: str = ""
     platforms: list[str] = field(default_factory=lambda: list(CAMPAIGN_PLATFORMS))
+    source_context: str = ""
 
 
 def resolve_zone(name: Optional[str]) -> ZoneInfo:
@@ -254,6 +255,8 @@ def _brief_block(brief: CampaignBrief) -> str:
         lines.append(f"Audience: {brief.audience[:600]}")
     if brief.brand_voice:
         lines.append(f"Brand voice: {brief.brand_voice[:200]}")
+    if brief.source_context:
+        lines.append(f"Brand research (website / Facebook page):\n{brief.source_context[:3500]}")
     return "\n".join(lines)
 
 

@@ -44,7 +44,12 @@ def as_utc(value: Optional[datetime]) -> Optional[datetime]:
     return value.astimezone(timezone.utc)
 
 
-def _brief(campaign: SocialCampaign) -> planner.CampaignBrief:
+def _brief(campaign: SocialCampaign, *, source_context: str = "") -> planner.CampaignBrief:
+    stored = ""
+    if isinstance(campaign.strategy, dict):
+        sources = campaign.strategy.get("sources")
+        if isinstance(sources, dict):
+            stored = str(sources.get("context") or "")
     return planner.CampaignBrief(
         name=campaign.name,
         goal=campaign.goal,
@@ -53,7 +58,247 @@ def _brief(campaign: SocialCampaign) -> planner.CampaignBrief:
         audience=campaign.audience or "",
         brand_voice=campaign.brand_voice or "",
         platforms=list(campaign.platforms or planner.CAMPAIGN_PLATFORMS),
+        source_context=(source_context or stored).strip(),
     )
+
+
+def _normalize_website_url(raw: Optional[str]) -> Optional[str]:
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not value.startswith(("http://", "https://")):
+        value = f"https://{value}"
+    return value[:1024]
+
+
+async def _collect_website_signals(url: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    from app.services.page_fetch_service import fetch_page_signals
+
+    signals = await fetch_page_signals(url)
+    if signals.get("fetch_status") != "ok":
+        error = signals.get("fetch_error") or signals.get("fetch_status") or "fetch_failed"
+        return None, f"Website could not be analyzed ({error})"
+    h1s = [str(h).strip() for h in (signals.get("h1") or []) if str(h).strip()]
+    snapshot = {
+        "url": signals.get("final_url") or url,
+        "title": signals.get("title"),
+        "meta_description": signals.get("meta_description"),
+        "h1": h1s[:5],
+        "word_count": signals.get("word_count") or 0,
+    }
+    return snapshot, None
+
+
+async def _collect_facebook_page(db: Session, user_id: int, page_id: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    from app.services.facebook_service import get_valid_facebook_page_context
+    from app.services.meta_graph_service import graph_get
+
+    try:
+        resolved_id, page_name, page_token = await get_valid_facebook_page_context(
+            db, user_id, page_id=page_id
+        )
+    except ValueError as exc:
+        return None, str(exc)
+    except Exception as exc:
+        logger.warning("Facebook page context failed for user %s: %s", user_id, exc)
+        return None, "Facebook Page could not be loaded. Reconnect Facebook and try again."
+
+    profile: dict[str, Any] = {"id": resolved_id, "name": page_name}
+    recent_posts: list[str] = []
+    try:
+        fields = await graph_get(
+            resolved_id,
+            page_token,
+            params={"fields": "name,about,category,fan_count,website,link,description"},
+        )
+        profile.update(
+            {
+                "name": fields.get("name") or page_name,
+                "about": fields.get("about") or fields.get("description"),
+                "category": fields.get("category"),
+                "fan_count": fields.get("fan_count"),
+                "website": fields.get("website"),
+                "link": fields.get("link"),
+            }
+        )
+    except Exception as exc:
+        logger.info("Facebook page profile fetch limited for %s: %s", resolved_id, exc)
+
+    try:
+        posts = await graph_get(
+            f"{resolved_id}/posts",
+            page_token,
+            params={"fields": "message,created_time", "limit": 5},
+        )
+        for item in posts.get("data") or []:
+            message = " ".join(str(item.get("message") or "").split()).strip()
+            if message:
+                recent_posts.append(message[:280])
+    except Exception as exc:
+        logger.info("Facebook page posts fetch limited for %s: %s", resolved_id, exc)
+
+    profile["recent_posts"] = recent_posts
+    return profile, None
+
+
+def _build_source_context(
+    *,
+    website: Optional[dict[str, Any]],
+    facebook: Optional[dict[str, Any]],
+) -> str:
+    parts: list[str] = []
+    if website:
+        parts.append("Website")
+        if website.get("title"):
+            parts.append(f"- Title: {website['title']}")
+        if website.get("meta_description"):
+            parts.append(f"- Meta description: {website['meta_description']}")
+        if website.get("h1"):
+            parts.append(f"- Headlines: {'; '.join(website['h1'][:5])}")
+        if website.get("url"):
+            parts.append(f"- URL: {website['url']}")
+    if facebook:
+        parts.append("Facebook Page")
+        if facebook.get("name"):
+            parts.append(f"- Name: {facebook['name']}")
+        if facebook.get("category"):
+            parts.append(f"- Category: {facebook['category']}")
+        if facebook.get("about"):
+            parts.append(f"- About: {str(facebook['about'])[:600]}")
+        if facebook.get("fan_count") is not None:
+            parts.append(f"- Followers: {facebook['fan_count']}")
+        if facebook.get("website"):
+            parts.append(f"- Page website: {facebook['website']}")
+        posts = facebook.get("recent_posts") or []
+        if posts:
+            parts.append("- Recent posts:")
+            parts.extend(f"  • {post}" for post in posts[:5])
+    return "\n".join(parts).strip()
+
+
+def _fallback_analyze_draft(
+    *,
+    website: Optional[dict[str, Any]],
+    facebook: Optional[dict[str, Any]],
+) -> dict[str, Optional[str]]:
+    name = None
+    if facebook and facebook.get("name"):
+        name = str(facebook["name"])[:160]
+    elif website and website.get("title"):
+        name = str(website["title"])[:160]
+
+    brief_bits: list[str] = []
+    if website and website.get("meta_description"):
+        brief_bits.append(str(website["meta_description"]))
+    elif website and website.get("h1"):
+        brief_bits.append(" / ".join(website["h1"][:3]))
+    if facebook and facebook.get("about"):
+        brief_bits.append(str(facebook["about"]))
+    if facebook and facebook.get("category"):
+        brief_bits.append(f"Category: {facebook['category']}")
+
+    cta = None
+    if website and website.get("url"):
+        cta = str(website["url"])
+    elif facebook and facebook.get("website"):
+        cta = str(facebook["website"])
+
+    voice = None
+    posts = (facebook or {}).get("recent_posts") or []
+    if posts:
+        voice = "Matches the tone of recent Facebook posts: clear, conversational, and direct."
+
+    return {
+        "name_suggestion": name,
+        "brief": " ".join(brief_bits).strip()[:4000] or None,
+        "offer": None,
+        "audience": None,
+        "brand_voice": voice,
+        "cta_url": cta,
+    }
+
+
+async def synthesize_brand_draft(source_context: str) -> dict[str, Optional[str]]:
+    """Turn scraped website / Facebook signals into editable campaign draft fields."""
+    from app.services.openrouter_service import generate_content, has_usable_llm_key
+
+    if not source_context.strip() or not has_usable_llm_key():
+        return {}
+    prompt = f"""You are preparing inputs for a Facebook / Instagram campaign planner.
+
+Brand research:
+{source_context[:3500]}
+
+Infer a practical campaign brief from this research. Do not invent prices, awards, or customer names.
+Return JSON only:
+{{"name_suggestion":"short campaign or brand name","brief":"2-4 sentences about what they sell and to whom","offer":"offer or lead magnet if clear, else null","audience":"who they sell to","brand_voice":"3-6 word voice","cta_url":"best website URL if present else null"}}"""
+    try:
+        raw = await generate_content(
+            prompt,
+            max_tokens=700,
+            temperature=0.4,
+            system="Return only JSON for campaign intake fields.",
+            timeout_seconds=60.0,
+        )
+    except Exception as exc:
+        logger.warning("Brand analyze LLM failed: %s", exc)
+        return {}
+    data = planner._extract_json(raw)
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "name_suggestion": planner._clean(data.get("name_suggestion"), 160),
+        "brief": planner._clean(data.get("brief"), 4000),
+        "offer": planner._clean(data.get("offer"), 2000),
+        "audience": planner._clean(data.get("audience"), 2000),
+        "brand_voice": planner._clean(data.get("brand_voice"), 255),
+        "cta_url": planner._clean(data.get("cta_url"), 1024),
+    }
+
+
+async def analyze_brand_sources(
+    db: Session,
+    user: User,
+    *,
+    website_url: Optional[str] = None,
+    facebook_page_id: Optional[str] = None,
+) -> dict[str, Any]:
+    url = _normalize_website_url(website_url)
+    page_id = (facebook_page_id or "").strip() or None
+    if not url and not page_id:
+        raise CampaignError("Add a website URL or choose a Facebook Page to analyze")
+
+    warnings: list[str] = []
+    website = None
+    facebook = None
+    if url:
+        website, website_error = await _collect_website_signals(url)
+        if website_error:
+            warnings.append(website_error)
+    if page_id:
+        facebook, facebook_error = await _collect_facebook_page(db, user.id, page_id)
+        if facebook_error:
+            warnings.append(facebook_error)
+
+    if not website and not facebook:
+        raise CampaignError(warnings[0] if warnings else "Nothing could be analyzed")
+
+    source_context = _build_source_context(website=website, facebook=facebook)
+    draft = _fallback_analyze_draft(website=website, facebook=facebook)
+    synthesized = await _with_llm(db, user.id, lambda: synthesize_brand_draft(source_context))
+    for key, value in (synthesized or {}).items():
+        if value:
+            draft[key] = value
+    if not draft.get("cta_url") and url:
+        draft["cta_url"] = url
+
+    return {
+        "website": website,
+        "facebook": facebook,
+        "draft": draft,
+        "source_context": source_context,
+        "warnings": warnings,
+    }
 
 
 def _clean_platforms(values: Optional[Iterable[str]]) -> list[str]:
@@ -155,6 +400,10 @@ async def create_campaign(db: Session, user: User, data: dict[str, Any], *, now:
     if not slots:
         raise CampaignError("No post times fall inside these dates. Pick a later end date.")
 
+    website_url = _normalize_website_url(data.get("website_url"))
+    facebook_page_id = (data.get("facebook_page_id") or "").strip() or None
+    source_context = (data.get("source_context") or "").strip()[:12000] or None
+
     campaign = SocialCampaign(
         user_id=user.id,
         name=name[:160],
@@ -176,8 +425,15 @@ async def create_campaign(db: Session, user: User, data: dict[str, Any], *, now:
     campaign.lead_page_slug = _new_slug(db)
     campaign.lead_page = default_lead_page(campaign)
 
-    brief = _brief(campaign)
+    brief = _brief(campaign, source_context=source_context or "")
     strategy = await _with_llm(db, user.id, lambda: planner.generate_strategy_and_ideas(brief, slots))
+    if website_url or facebook_page_id or source_context:
+        strategy = dict(strategy or {})
+        strategy["sources"] = {
+            "website_url": website_url,
+            "facebook_page_id": facebook_page_id,
+            "context": source_context,
+        }
     campaign.strategy = strategy
     db.add(campaign)
     db.flush()
@@ -491,11 +747,38 @@ async def _render_slide_png(
     return png or _render_local_fallback_png(headline=headline, description=body)
 
 
-async def prepare_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
-    """Write the caption + slides and render one image per slide."""
+async def _render_slot_media(db: Session, slot: CampaignSlot, user: User) -> list[str]:
+    """Render one PNG per slide. Caller must ensure slides exist."""
     from app.services.social_media_storage import save_png_base64
     from app.services.weekly_social_media import active_template_settings
 
+    campaign = slot.campaign
+    template_settings = active_template_settings(db, user.id)
+    media: list[str] = []
+    for index, slide in enumerate(slot.slides or []):
+        png = await _with_llm(
+            db,
+            user.id,
+            lambda slide=slide, index=index: _render_slide_png(
+                db,
+                user,
+                headline=slide.get("headline") or slot.topic or campaign.name,
+                body=slide.get("body") or "",
+                hashtags=list(slot.hashtags or [])[:3] if index == 0 else [],
+                template_settings=template_settings,
+                background_query=(slot.topic or campaign.name) if index == 0 else None,
+            ),
+        )
+        if not png:
+            raise RuntimeError(f"Could not render image for slide {index + 1}")
+        media.append(save_png_base64(png))
+    if not media:
+        raise RuntimeError("No slides to render")
+    return media
+
+
+async def prepare_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
+    """Write the caption + slides and render one image per slide."""
     campaign = slot.campaign
     user = db.query(User).filter(User.id == slot.user_id).first()
     if not user:
@@ -522,33 +805,46 @@ async def prepare_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
             slot.caption = slot.caption or content["caption"]
             slot.hashtags = slot.hashtags or content["hashtags"]
             slot.slides = slot.slides or content["slides"]
-        template_settings = active_template_settings(db, user.id)
-        media: list[str] = []
-        for index, slide in enumerate(slot.slides or []):
-            png = await _with_llm(
-                db,
-                user.id,
-                lambda slide=slide, index=index: _render_slide_png(
-                    db,
-                    user,
-                    headline=slide.get("headline") or slot.topic or campaign.name,
-                    body=slide.get("body") or "",
-                    hashtags=list(slot.hashtags or [])[:3] if index == 0 else [],
-                    template_settings=template_settings,
-                    background_query=(slot.topic or campaign.name) if index == 0 else None,
-                ),
-            )
-            if not png:
-                raise RuntimeError(f"Could not render image for slide {index + 1}")
-            media.append(save_png_base64(png))
-        if not media:
-            raise RuntimeError("No slides to render")
-        slot.media = media
+        slot.media = await _render_slot_media(db, slot, user)
         slot.status = "needs_review" if campaign.require_review else "ready"
     except Exception as exc:
         logger.exception("Campaign slot %s content generation failed", slot.id)
         slot.status = "failed"
         slot.error_message = f"Content generation failed: {exc}"[:2000]
+    db.commit()
+    db.refresh(slot)
+    return slot
+
+
+async def regenerate_slot_graphic(db: Session, slot: CampaignSlot) -> CampaignSlot:
+    """Re-render PNGs from existing slide text. Keeps caption, slides, and hashtags.
+
+    Previously published posts always return to needs_review so cron cannot
+    auto-repost; the user can approve and publish again after checking the graphic.
+    """
+    if slot.status in ("generating", "publishing", "skipped"):
+        raise CampaignError(f"A {slot.status} post cannot regenerate its graphic")
+    if not slot.slides:
+        raise CampaignError("Generate the post first so there is slide text to render")
+
+    campaign = slot.campaign
+    user = db.query(User).filter(User.id == slot.user_id).first()
+    if not user:
+        raise LookupError("User not found")
+
+    was_published = slot.status == "published"
+    slot.status = "generating"
+    slot.error_message = None
+    db.commit()
+    try:
+        slot.media = await _render_slot_media(db, slot, user)
+        # Previously published posts always need review so cron does not auto-repost
+        # (Facebook may already have succeeded while Instagram failed).
+        slot.status = "needs_review" if (was_published or campaign.require_review) else "ready"
+    except Exception as exc:
+        logger.exception("Campaign slot %s graphic regenerate failed", slot.id)
+        slot.status = "failed"
+        slot.error_message = f"Graphic regenerate failed: {exc}"[:2000]
     db.commit()
     db.refresh(slot)
     return slot
