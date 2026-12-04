@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -205,6 +206,37 @@ async def publish_page_photo(
         data={"caption": caption[:63206], "published": "true"},
         files={"source": (filename, image_bytes, content_type)},
     )
+
+
+async def publish_page_multi_photo(
+    page_access_token: str,
+    *,
+    page_id: str,
+    message: str,
+    images: list[bytes],
+) -> dict[str, Any]:
+    """Publish several images as one Page post: upload unpublished photos, then attach them."""
+    if len(images) < 2:
+        raise ValueError("A multi-photo post needs at least 2 images")
+    media_ids: list[str] = []
+    for index, image_bytes in enumerate(images[:10]):
+        content_type = "image/jpeg" if image_bytes.startswith(b"\xff\xd8\xff") else "image/png"
+        extension = "jpg" if content_type == "image/jpeg" else "png"
+        uploaded = await graph_post_multipart(
+            f"{page_id}/photos",
+            page_access_token,
+            data={"published": "false"},
+            files={"source": (f"slide-{index + 1}.{extension}", image_bytes, content_type)},
+        )
+        photo_id = uploaded.get("id")
+        if not photo_id:
+            raise ValueError("Facebook photo upload failed")
+        media_ids.append(str(photo_id))
+
+    data: dict[str, Any] = {"message": message[:63206]}
+    for index, media_id in enumerate(media_ids):
+        data[f"attached_media[{index}]"] = json.dumps({"media_fbid": media_id})
+    return await graph_post(f"{page_id}/feed", page_access_token, data=data)
 
 
 def set_default_page(db: Session, account: SocialAccount, page_id: str, page_name: str) -> SocialAccount:

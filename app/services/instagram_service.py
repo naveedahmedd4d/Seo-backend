@@ -353,3 +353,67 @@ def set_default_instagram_account(
         metadata["default_page_id"] = match.get("page_id")
         metadata["default_page_access_token"] = match.get("page_access_token")
     return update_social_account_metadata(db, account, metadata)
+
+
+async def _wait_for_container(get, container_id: str, access_token: str, *, attempts: int = 15) -> None:
+    for _ in range(attempts):
+        status_payload = await get(
+            str(container_id),
+            access_token,
+            params={"fields": "status_code"},
+        )
+        status = status_payload.get("status_code")
+        if status == "FINISHED":
+            return
+        if status == "ERROR":
+            raise ValueError("Instagram media processing failed")
+        await asyncio.sleep(2)
+
+
+async def publish_instagram_carousel_post(
+    ig_user_id: str,
+    access_token: str,
+    *,
+    image_urls: list[str],
+    caption: str,
+    api_source: str = "instagram",
+) -> dict[str, Any]:
+    """Publish 2-10 public image URLs as one Instagram carousel post."""
+    urls = [u for u in image_urls if u][:10]
+    if len(urls) < 2:
+        raise ValueError("An Instagram carousel needs at least 2 images")
+    post = instagram_graph_post if api_source == "instagram" else graph_post
+    get = instagram_graph_get if api_source == "instagram" else graph_get
+
+    children: list[str] = []
+    for url in urls:
+        item = await post(
+            f"{ig_user_id}/media",
+            access_token,
+            data={"image_url": url, "is_carousel_item": "true"},
+        )
+        child_id = item.get("id")
+        if not child_id:
+            raise ValueError("Instagram carousel item creation failed")
+        children.append(str(child_id))
+    for child_id in children:
+        await _wait_for_container(get, child_id, access_token)
+
+    container = await post(
+        f"{ig_user_id}/media",
+        access_token,
+        data={
+            "media_type": "CAROUSEL",
+            "children": ",".join(children),
+            "caption": caption[:2200],
+        },
+    )
+    creation_id = container.get("id")
+    if not creation_id:
+        raise ValueError("Instagram carousel container creation failed")
+    await _wait_for_container(get, str(creation_id), access_token)
+    return await post(
+        f"{ig_user_id}/media_publish",
+        access_token,
+        data={"creation_id": creation_id},
+    )
