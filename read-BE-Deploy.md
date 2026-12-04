@@ -58,6 +58,7 @@ pip install -r requirements.txt
 | `JWT_EXPIRATION` | `3600` |
 | `CORS_ORIGINS` | `["https://launchtrendai.vercel.app"]` — **no trailing slash** |
 | `SERPAPI_KEY` | SerpAPI key |
+| `UNSPLASH_ACCESS_KEY` | Unsplash Access Key (optional; preferred for social images) |
 | `TAVILY_API_KEY` | Tavily key |
 | `GROQ_API_KEY` | Groq key |
 | `APIFY_API_KEY` | Platform-owner fallback for Apify. Normal Reddit Trends requests use the encrypted per-user key saved in dashboard Settings. |

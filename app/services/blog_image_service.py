@@ -408,12 +408,36 @@ async def _fetch_graphic_featured_candidates(
     *,
     num_results: int = 24,
 ) -> List[Dict[str, Any]]:
-    """Prefer Custom Image Search; fall back to SerpAPI photo/landscape filters."""
+    """Prefer Unsplash, then Custom Image Search, then SerpAPI photo/landscape."""
     from app.services.custom_image_search_service import (
         is_custom_image_search_configured,
         search_images_for_user,
     )
     from app.services.llm_settings_service import resolve_api_key_optional
+
+    unsplash_key = resolve_api_key_optional(db, user_id, "unsplash")
+    if unsplash_key:
+        try:
+            from app.services.unsplash_service import search_images as unsplash_search
+
+            images = await unsplash_search(
+                keyword,
+                num_results=num_results,
+                api_key=unsplash_key,
+                orientation="landscape",
+            )
+            if images:
+                return images
+            logger.info(
+                "Unsplash returned no graphic featured candidates for user %s",
+                user_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Unsplash failed for graphic featured (user %s): %s",
+                user_id,
+                exc,
+            )
 
     if is_custom_image_search_configured(db, user_id):
         try:

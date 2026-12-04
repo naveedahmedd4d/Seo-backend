@@ -203,8 +203,35 @@ async def search_social_images(
     num_results: int = 10,
     *,
     serpapi_key: Optional[str] = None,
+    unsplash_key: Optional[str] = None,
 ) -> List[dict[str, Any]]:
-    """Prefer Custom Image Search for social posts; fall back to SerpAPI."""
+    """Prefer Unsplash, then Custom Image Search, then SerpAPI."""
+    from app.services.llm_settings_service import resolve_api_key_optional
+
+    unsplash = (unsplash_key or "").strip()
+    if not unsplash:
+        unsplash = (resolve_api_key_optional(db, user_id, "unsplash") or "").strip()
+
+    if unsplash:
+        try:
+            from app.services.unsplash_service import search_images as unsplash_search
+
+            images = await unsplash_search(
+                keyword, num_results=num_results, api_key=unsplash
+            )
+            if images:
+                return images
+            logger.info(
+                "Unsplash returned no images for user %s; trying next provider",
+                user_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Unsplash failed for user %s; falling back: %s",
+                user_id,
+                exc,
+            )
+
     if is_custom_image_search_configured(db, user_id):
         try:
             images = await search_images_for_user(

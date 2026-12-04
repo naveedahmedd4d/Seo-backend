@@ -22,6 +22,8 @@ class Settings(BaseSettings):
 
     # External APIs
     serpapi_key: Optional[str] = None
+    # Unsplash Access Key (Client-ID) for free licensed stock photos
+    unsplash_access_key: Optional[str] = None
     mangools_api_token: Optional[str] = None
     tavily_api_key: Optional[str] = None
     # OpenRouter: used exclusively for blog generation when configured.

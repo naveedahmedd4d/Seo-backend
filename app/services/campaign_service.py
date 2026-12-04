@@ -856,15 +856,76 @@ def _finalize_manual_media_status(slot: CampaignSlot, *, was_published: bool) ->
     slot.status = "needs_review" if (was_published or campaign.require_review) else "ready"
 
 
-def set_slot_media(
+def _slide_overlay_copy(slot: CampaignSlot, index: int) -> tuple[str, str]:
+    """Headline + supporting line burned onto a branded graphic."""
+    campaign = slot.campaign
+    slides = slot.slides or []
+    slide = slides[index] if index < len(slides) and isinstance(slides[index], dict) else {}
+    headline = (
+        str(slide.get("headline") or "").strip()
+        or (slot.topic or "").strip()
+        or (slot.hook or "").strip()
+        or campaign.name
+    )
+    body = (
+        str(slide.get("body") or "").strip()
+        or (slot.caption or "").strip()
+        or (slot.cta or "").strip()
+    )
+    return headline[:120], body[:300]
+
+
+async def _brand_source_filename(
+    db: Session,
+    user: User,
+    slot: CampaignSlot,
+    *,
+    source_filename: str,
+    index: int,
+    template_settings: dict[str, Any],
+) -> str:
+    """Overlay brand logo + slide caption onto a source image; fall back to the source."""
+    from app.services.openrouter_service import _ensure_pro1_highlight_markup
+    from app.services.social_media_storage import public_image_url, save_png_base64
+    from app.services.weekly_social_media import _render_local_fallback_png, _render_social_card_png
+
+    headline, body = _slide_overlay_copy(slot, index)
+    variant = str(template_settings.get("templateVariant") or "pro-1")
+    card_headline = _ensure_pro1_highlight_markup(headline) if variant in ("pro-1", "pro-2") else headline
+    background_url = public_image_url(source_filename)
+    png = await _render_social_card_png(
+        headline=card_headline,
+        description=body,
+        story=None,
+        hashtags=list(slot.hashtags or [])[:3] if index == 0 else [],
+        background_image_url=background_url,
+        template_settings=template_settings,
+    )
+    if not png:
+        # Keep the uploaded photo if the remote card renderer is unavailable.
+        logger.warning(
+            "Campaign slot %s: branded render unavailable; keeping source image %s",
+            slot.id,
+            source_filename,
+        )
+        return source_filename
+    try:
+        return save_png_base64(png)
+    except Exception:
+        fallback = _render_local_fallback_png(headline=headline, description=body)
+        return save_png_base64(fallback) if fallback else source_filename
+
+
+async def set_slot_media(
     db: Session,
     slot: CampaignSlot,
     *,
     images_base64: Optional[list[str]] = None,
     filenames: Optional[list[str]] = None,
 ) -> CampaignSlot:
-    """Replace slot graphics from uploads and/or library filenames."""
+    """Replace slot graphics from uploads/library, branding each with logo + caption."""
     from app.services.social_media_storage import resolve_media_path, save_image_base64
+    from app.services.weekly_social_media import active_template_settings
 
     if slot.status in ("generating", "publishing", "skipped"):
         raise CampaignError(f"A {slot.status} post cannot change its graphic")
@@ -876,10 +937,14 @@ def set_slot_media(
     if len(uploads) + len(picks) > 10:
         raise CampaignError("A post can have at most 10 images")
 
-    media: list[str] = []
+    user = db.query(User).filter(User.id == slot.user_id).first()
+    if not user:
+        raise LookupError("User not found")
+
+    sources: list[str] = []
     for raw in uploads:
         try:
-            media.append(save_image_base64(raw))
+            sources.append(save_image_base64(raw))
         except ValueError as exc:
             raise CampaignError(str(exc)) from exc
     for name in picks:
@@ -887,11 +952,32 @@ def set_slot_media(
             path = resolve_media_path(name)
         except FileNotFoundError as exc:
             raise CampaignError(f"Library image not found: {name}") from exc
-        media.append(path.name)
+        sources.append(path.name)
 
     was_published = slot.status == "published"
-    slot.media = media
-    _finalize_manual_media_status(slot, was_published=was_published)
+    slot.status = "generating"
+    slot.error_message = None
+    db.commit()
+
+    try:
+        template_settings = active_template_settings(db, user.id)
+        media: list[str] = []
+        for index, source_filename in enumerate(sources):
+            branded = await _brand_source_filename(
+                db,
+                user,
+                slot,
+                source_filename=source_filename,
+                index=index,
+                template_settings=template_settings,
+            )
+            media.append(branded)
+        slot.media = media
+        _finalize_manual_media_status(slot, was_published=was_published)
+    except Exception as exc:
+        logger.exception("Campaign slot %s media brand failed", slot.id)
+        slot.status = "failed"
+        slot.error_message = f"Graphic update failed: {exc}"[:2000]
     db.commit()
     db.refresh(slot)
     return slot

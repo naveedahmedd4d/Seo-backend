@@ -355,16 +355,16 @@ async def regenerate_slot_graphic(
 
 
 @router.post("/slots/{slot_id}/media", response_model=SlotResponse)
-def set_slot_media(
+async def set_slot_media(
     slot_id: int,
     payload: SlotMediaRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Replace slot graphics with uploaded images or library filenames."""
+    """Replace slot graphics with uploaded/library images, branded with logo + caption."""
     slot = _load_slot(db, current_user, slot_id)
     try:
-        svc.set_slot_media(
+        await svc.set_slot_media(
             db,
             slot,
             images_base64=payload.images_base64,

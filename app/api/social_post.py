@@ -415,7 +415,7 @@ async def generate_social_post(
                     detail="Enter a topic or search query.",
                 )
             # SerpAPI is optional: news when available, otherwise query-only LLM copy.
-            # Background images prefer Custom Image Search Api via /api/images/search.
+            # Background images: Unsplash → Custom Image Search → SerpAPI.
             bundle = await build_news_bundle(
                 query,
                 template_variant=request.template_variant,

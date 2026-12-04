@@ -36,6 +36,7 @@ ApiKeyProvider = Literal[
     "trending_fallback_groq",
     "blog_fallback_groq",
     "serpapi",
+    "unsplash",
     "tavily",
     "mangools",
     "apify",
@@ -127,6 +128,10 @@ class LlmSettingsResponse(BaseModel):
     serpapi_hint: Optional[str] = None
     serpapi_platform_available: bool = False
 
+    unsplash_configured: bool = False
+    unsplash_hint: Optional[str] = None
+    unsplash_platform_available: bool = False
+
     custom_image_search_configured: bool = False
     custom_image_search_api_key_configured: bool = False
     custom_image_search_api_key_hint: Optional[str] = None
@@ -169,6 +174,7 @@ class LlmSettingsUpdateRequest(BaseModel):
     trending_fallback_groq_api_key: Optional[str] = None
     blog_fallback_groq_api_key: Optional[str] = None
     serpapi_api_key: Optional[str] = None
+    unsplash_api_key: Optional[str] = None
     custom_image_search_api_key: Optional[str] = None
     custom_image_search_base_url: Optional[str] = None
     tavily_api_key: Optional[str] = None
@@ -187,6 +193,7 @@ class LlmSettingsUpdateRequest(BaseModel):
     clear_trending_fallback_groq_api_key: bool = False
     clear_blog_fallback_groq_api_key: bool = False
     clear_serpapi_api_key: bool = False
+    clear_unsplash_api_key: bool = False
     clear_custom_image_search: bool = False
     clear_tavily_api_key: bool = False
     clear_mangools_api_token: bool = False

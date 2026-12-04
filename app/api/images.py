@@ -42,24 +42,26 @@ async def search_images_endpoint(
 ):
     """Search images by keyword and save to history.
 
-    Prefer Custom Image Search Api when configured (Social Post backgrounds);
-    fall back to SerpAPI. Advanced SerpAPI filters apply only on the SerpAPI path.
+    Prefer Unsplash, then Custom Image Search, then SerpAPI.
+    Advanced SerpAPI filters apply only on the SerpAPI-only path.
     """
     try:
         serp_key = resolve_api_key_optional(db, current_user, "serpapi")
+        unsplash_key = resolve_api_key_optional(db, current_user, "unsplash")
         custom_ready = is_custom_image_search_configured(db, current_user.id)
-        if not custom_ready and not serp_key:
+        if not unsplash_key and not custom_ready and not serp_key:
             raise ValueError(
-                "Add your Custom Image Search Api or SerpAPI key in Settings"
+                "Add your Unsplash, Custom Image Search, or SerpAPI key in Settings"
             )
 
-        if custom_ready:
+        if unsplash_key or custom_ready:
             images_data = await search_social_images(
                 db,
                 current_user.id,
                 request.keyword,
                 num_results=request.num_results,
                 serpapi_key=serp_key,
+                unsplash_key=unsplash_key,
             )
         else:
             images_data = await search_images(

@@ -70,9 +70,14 @@ async def _search_background_candidates(
     query: str,
 ) -> list[dict[str, Any]]:
     serp_key = resolve_api_key_optional(db, user, "serpapi")
-    if not serp_key and not is_custom_image_search_configured(db, user.id):
+    unsplash_key = resolve_api_key_optional(db, user, "unsplash")
+    if (
+        not unsplash_key
+        and not serp_key
+        and not is_custom_image_search_configured(db, user.id)
+    ):
         logger.info(
-            "Weekly social media: no Custom Image Search or SerpAPI key for user %s",
+            "Weekly social media: no Unsplash, Custom Image Search, or SerpAPI key for user %s",
             user.id,
         )
         return []
@@ -83,6 +88,7 @@ async def _search_background_candidates(
             (query or "").strip() or "news",
             num_results=SERP_CANDIDATE_COUNT,
             serpapi_key=serp_key,
+            unsplash_key=unsplash_key,
         )
     except Exception as exc:
         logger.warning("Weekly social media: image search failed: %s", exc)

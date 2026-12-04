@@ -38,6 +38,7 @@ ApiKeyProvider = Literal[
     "trending_fallback_groq",
     "blog_fallback_groq",
     "serpapi",
+    "unsplash",
     "tavily",
     "mangools",
     "apify",
@@ -79,6 +80,7 @@ _PROVIDER_LABELS = {
     "trending_fallback_groq": "Trending fallback Groq",
     "blog_fallback_groq": "Blog fallback Groq",
     "serpapi": "SerpAPI",
+    "unsplash": "Unsplash",
     "tavily": "Tavily",
     "mangools": "Mangools",
     "apify": "Apify",
@@ -95,6 +97,7 @@ _ROW_ATTR = {
     "trending_fallback_groq": "trending_fallback_groq_api_key",
     "blog_fallback_groq": "blog_fallback_groq_api_key",
     "serpapi": "serpapi_api_key",
+    "unsplash": "unsplash_api_key",
     "tavily": "tavily_api_key",
     "mangools": "mangools_api_token",
     "apify": "apify_api_key",
@@ -241,6 +244,7 @@ def _platform_env_key(provider: ApiKeyProvider) -> Optional[str]:
         "blog_fallback_groq": settings.blog_fallback_groq_api_key
         or settings.trending_fallback_groq_api_key,
         "serpapi": settings.serpapi_key,
+        "unsplash": getattr(settings, "unsplash_access_key", None),
         "tavily": settings.tavily_api_key,
         "mangools": settings.mangools_api_token,
         "apify": settings.apify_api_key,
@@ -356,6 +360,9 @@ def to_public_response(
         serpapi_configured=bool(row.serpapi_api_key),
         serpapi_hint=_mask_hint(row.serpapi_api_key),
         serpapi_platform_available=platform_flag("serpapi"),
+        unsplash_configured=bool(getattr(row, "unsplash_api_key", None)),
+        unsplash_hint=_mask_hint(getattr(row, "unsplash_api_key", None)),
+        unsplash_platform_available=platform_flag("unsplash"),
         custom_image_search_configured=_is_custom_image_search_row_ready(row),
         custom_image_search_api_key_configured=bool(
             getattr(row, "custom_image_search_api_key", None)
@@ -495,6 +502,7 @@ def upsert_settings(
     trending_fallback_groq_api_key: Optional[str] = None,
     blog_fallback_groq_api_key: Optional[str] = None,
     serpapi_api_key: Optional[str] = None,
+    unsplash_api_key: Optional[str] = None,
     custom_image_search_api_key: Optional[str] = None,
     custom_image_search_base_url: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
@@ -512,6 +520,7 @@ def upsert_settings(
     clear_trending_fallback_groq_api_key: bool = False,
     clear_blog_fallback_groq_api_key: bool = False,
     clear_serpapi_api_key: bool = False,
+    clear_unsplash_api_key: bool = False,
     clear_custom_image_search: bool = False,
     clear_tavily_api_key: bool = False,
     clear_mangools_api_token: bool = False,
@@ -595,6 +604,7 @@ def upsert_settings(
         clear=clear_blog_fallback_groq_api_key,
     )
     _apply_key_field(row, "serpapi_api_key", value=serpapi_api_key, clear=clear_serpapi_api_key)
+    _apply_key_field(row, "unsplash_api_key", value=unsplash_api_key, clear=clear_unsplash_api_key)
     if clear_custom_image_search:
         row.custom_image_search_api_key = None
         row.custom_image_search_base_url = None

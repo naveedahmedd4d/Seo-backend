@@ -514,7 +514,11 @@ def test_set_slot_media_from_upload_and_library(client, db_session, tmp_path):
     db_session.add(slot)
     db_session.commit()
 
-    with patch("app.services.social_media_storage.UPLOAD_DIR", tmp_path):
+    with patch("app.services.social_media_storage.UPLOAD_DIR", tmp_path), patch(
+        "app.services.campaign_service._brand_source_filename",
+        new_callable=AsyncMock,
+        side_effect=lambda *_args, source_filename, **_kwargs: source_filename,
+    ):
         uploaded = client.post(
             f"/api/campaigns/slots/{slot.id}/media",
             json={"images_base64": [MINIMAL_PNG_B64]},
@@ -537,6 +541,47 @@ def test_set_slot_media_from_upload_and_library(client, db_session, tmp_path):
         )
         assert picked.status_code == 200
         assert picked.json()["media_urls"]
+
+
+def test_brand_source_filename_uses_slide_copy_and_logo_settings(db_session, tmp_path):
+    import asyncio
+    import base64 as b64
+
+    _user, _campaign, slot = _seed_campaign(db_session, require_review=False)
+    slot.slides = [{"headline": "Meet customers first", "body": "An outdated site costs trust"}]
+    slot.caption = "Full post caption"
+    db_session.commit()
+    (tmp_path / "source.png").write_bytes(b64.b64decode(MINIMAL_PNG_B64))
+
+    captured = {}
+
+    async def fake_render(**kwargs):
+        captured.update(kwargs)
+        return MINIMAL_PNG_B64
+
+    with patch("app.services.social_media_storage.UPLOAD_DIR", tmp_path), patch(
+        "app.services.weekly_social_media._render_social_card_png",
+        side_effect=fake_render,
+    ), patch(
+        "app.services.openrouter_service._ensure_pro1_highlight_markup",
+        side_effect=lambda value: value,
+    ):
+        branded = asyncio.run(
+            svc._brand_source_filename(
+                db_session,
+                _user,
+                slot,
+                source_filename="source.png",
+                index=0,
+                template_settings={"templateVariant": "pro-1", "badgeImageUrl": "https://cdn.test/logo.png"},
+            )
+        )
+
+    assert branded.endswith(".png")
+    assert captured["headline"] == "Meet customers first"
+    assert captured["description"] == "An outdated site costs trust"
+    assert captured["background_image_url"].endswith("/source.png")
+    assert captured["template_settings"]["badgeImageUrl"] == "https://cdn.test/logo.png"
 
 
 def test_regenerate_graphic_keeps_copy_and_unlocks_published(db_session, tmp_path):
