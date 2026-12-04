@@ -2,7 +2,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from fastapi import Request
 from sqlalchemy import func
@@ -39,16 +39,83 @@ class InstagramOAuthCredentials(OAuthAppCredentials):
     config_id: str
 
 
+def normalize_instagram_config_id(raw: Optional[str]) -> Optional[str]:
+    """Return a Facebook Login for Business config_id, unwrapping pasted Login URLs.
+
+    Users often paste Meta's full Login URL (or a nested oauth URL) into the
+    config_id field. Extract the innermost ``config_id`` query value so OAuth
+    does not send ``config_id=https://www.facebook.com/dialog/oauth?...``.
+    """
+    value = (raw or "").strip()
+    if not value:
+        return None
+
+    def _looks_like_login_url(text: str) -> bool:
+        lowered = text.casefold()
+        return (
+            "://" in text
+            or "%3a%2f%2f" in lowered
+            or "facebook.com" in lowered
+            or "instagram.com" in lowered
+            or "dialog/oauth" in lowered
+            or text.startswith("http")
+        )
+
+    for _ in range(5):
+        candidate = value.strip()
+        if not candidate:
+            return None
+
+        # Unwrap a fully percent-encoded URL once so query parsing still sees
+        # encoded nested ``config_id`` values (``%26`` must stay encoded).
+        if "://" not in candidate and "%3a%2f%2f" in candidate.casefold():
+            candidate = unquote(candidate).strip()
+
+        if "config_id=" in candidate or _looks_like_login_url(candidate):
+            to_parse = candidate if "://" in candidate else f"https://x/?{candidate}"
+            nested = (parse_qs(urlparse(to_parse).query).get("config_id") or [None])[0]
+            if nested:
+                nested = nested.strip()
+                if nested and nested != value:
+                    value = nested
+                    continue
+            if _looks_like_login_url(candidate):
+                raise ValueError(
+                    "config_id must be the Configuration ID from Meta (digits only), "
+                    "not the Login URL. Open the configuration and copy config_id."
+                )
+        if _looks_like_login_url(candidate):
+            raise ValueError(
+                "config_id must be the Configuration ID from Meta (digits only), "
+                "not the Login URL. Open the configuration and copy config_id."
+            )
+        return candidate
+
+    if _looks_like_login_url(value):
+        raise ValueError(
+            "config_id must be the Configuration ID from Meta (digits only), "
+            "not the Login URL. Open the configuration and copy config_id."
+        )
+    return value.strip() or None
+
+
 def pack_instagram_client_id(app_id: str, config_id: str) -> str:
     """Persist Meta App ID + Unified Login config_id in social_platform_apps.client_id."""
-    return f"{app_id.strip()}#{config_id.strip()}"
+    normalized = normalize_instagram_config_id(config_id)
+    if not normalized:
+        raise ValueError("config_id is required")
+    return f"{app_id.strip()}#{normalized}"
 
 
 def unpack_instagram_client_id(raw: str) -> tuple[str, Optional[str]]:
     value = (raw or "").strip()
     if "#" in value:
         app_id, config_id = value.split("#", 1)
-        return app_id.strip(), (config_id.strip() or None)
+        try:
+            return app_id.strip(), normalize_instagram_config_id(config_id)
+        except ValueError:
+            # Keep a bad stored value visible so setup UI can prompt a fix.
+            return app_id.strip(), (config_id.strip() or None)
     return value, None
 
 
@@ -465,23 +532,33 @@ def get_instagram_app_credentials(
     from app.config import settings
 
     resolved_redirect_uri = redirect_uri or get_instagram_redirect_uri()
-    override_config = (config_id or "").strip() or None
+    try:
+        override_config = normalize_instagram_config_id(config_id)
+    except ValueError:
+        return None
 
     if settings.instagram_app_id and settings.instagram_app_secret:
-        env_config = settings.instagram_config_id or override_config
+        try:
+            env_normalized = normalize_instagram_config_id(settings.instagram_config_id)
+        except ValueError:
+            env_normalized = None
+        env_config = env_normalized or override_config
         if not env_config:
             return None
         return InstagramOAuthCredentials(
             client_id=settings.instagram_app_id.strip(),
             client_secret=settings.instagram_app_secret.strip(),
             redirect_uri=resolved_redirect_uri,
-            config_id=str(env_config).strip(),
+            config_id=env_config,
         )
 
     user_row = get_user_platform_app(db, user_id, "instagram")
     if user_row:
         app_id, stored_config = unpack_instagram_client_id(user_row.client_id)
-        resolved_config = override_config or stored_config
+        try:
+            resolved_config = override_config or normalize_instagram_config_id(stored_config)
+        except ValueError:
+            return None
         if not resolved_config:
             return None
         return InstagramOAuthCredentials(

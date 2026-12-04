@@ -231,15 +231,22 @@ def _facebook_setup_credentials_meta(db: Session, current_user: User) -> dict:
 def _instagram_setup_credentials_meta(db: Session, current_user: User) -> dict:
     """Describe where Unified Login Meta App ID/secret/config_id come from."""
     from app.config import settings
-    from app.services.social_platform_app_service import unpack_instagram_client_id
+    from app.services.social_platform_app_service import (
+        normalize_instagram_config_id,
+        unpack_instagram_client_id,
+    )
 
     if instagram_env_credentials_configured():
+        try:
+            env_config = normalize_instagram_config_id(settings.instagram_config_id)
+        except ValueError:
+            env_config = settings.instagram_config_id
         return {
             "credentials_source": "environment",
             "credentials_editable": False,
             "can_clear_credentials": False,
             "client_id": None,
-            "config_id": settings.instagram_config_id,
+            "config_id": env_config,
         }
 
     user_app = get_user_platform_app(db, current_user.id, "instagram")
@@ -1768,10 +1775,18 @@ async def instagram_connect(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    from app.services.social_platform_app_service import pack_instagram_client_id
+    from app.services.social_platform_app_service import (
+        normalize_instagram_config_id,
+        pack_instagram_client_id,
+    )
 
     redirect_uri = get_instagram_redirect_uri(http_request)
-    config_id = (request.config_id or "").strip() or None
+    try:
+        config_id = normalize_instagram_config_id(request.config_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
     # Persist Meta App ID + config_id unless server env forces platform credentials.
     if not instagram_env_credentials_configured():
@@ -1834,6 +1849,22 @@ async def instagram_connect(
                 "available for newer Meta apps."
             ),
         )
+
+    # Heal rows where a Login URL was previously saved as config_id.
+    if not instagram_env_credentials_configured():
+        existing = get_user_platform_app(db, current_user.id, "instagram")
+        if existing:
+            from app.services.wordpress_service import decrypt_api_key
+
+            packed = pack_instagram_client_id(credentials.client_id, credentials.config_id)
+            if existing.client_id != packed:
+                upsert_user_platform_app(
+                    db,
+                    current_user.id,
+                    "instagram",
+                    packed,
+                    decrypt_api_key(existing.client_secret),
+                )
 
     state = create_oauth_state_token(current_user, "instagram")
     return SocialAccountConnectResponse(

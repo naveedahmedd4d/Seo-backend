@@ -424,6 +424,66 @@ def test_instagram_connect_accepts_byo_credentials(client, auth_headers, monkeyp
     assert "ig-byo-secret-value" not in authorization_url
 
 
+def test_normalize_instagram_config_id_extracts_from_login_url():
+    from app.services.social_platform_app_service import normalize_instagram_config_id
+
+    login_url = (
+        "https://www.facebook.com/dialog/oauth?client_id=3681442308672172"
+        "&config_id=1072257259206126&display=popup&redirect_uri="
+        "https%3A%2F%2Fseo-backend-vvh4.onrender.com%2Fapi%2Fsocial-accounts%2Finstagram%2Fcallback"
+        "&response_type=code&prompt=login"
+    )
+    assert normalize_instagram_config_id(login_url) == "1072257259206126"
+
+    # Fully URL-encoded Login URL as config_id (the bug users hit).
+    encoded_as_config = (
+        "https%3A%2F%2Fwww.facebook.com%2Fdialog%2Foauth%3Fclient_id%3D3681442308672172"
+        "%26config_id%3D1072257259206126%26display%3Dpopup%26response_type%3Dcode"
+    )
+    assert normalize_instagram_config_id(encoded_as_config) == "1072257259206126"
+
+    # Nested Login URL stored as config_id (exact production failure shape).
+    nested = (
+        "https://www.facebook.com/dialog/oauth?client_id=3681442308672172"
+        "&config_id=https%3A%2F%2Fwww.facebook.com%2Fdialog%2Foauth%3Fclient_id%3D3681442308672172"
+        "%26config_id%3D1072257259206126%26display%3Dpopup%26response_type%3Dcode"
+        "&redirect_uri=https%3A%2F%2Fseo-backend-vvh4.onrender.com%2Fapi%2Fsocial-accounts%2Finstagram%2Fcallback"
+        "&response_type=code"
+    )
+    assert normalize_instagram_config_id(nested) == "1072257259206126"
+    assert normalize_instagram_config_id("1072257259206126") == "1072257259206126"
+
+
+def test_instagram_connect_extracts_config_id_from_pasted_login_url(
+    client, auth_headers, monkeypatch
+):
+    monkeypatch.setattr("app.config.settings.instagram_app_id", None)
+    monkeypatch.setattr("app.config.settings.instagram_app_secret", None)
+    monkeypatch.setattr("app.config.settings.instagram_config_id", None)
+    monkeypatch.setattr("app.config.settings.meta_app_id", None)
+    monkeypatch.setattr("app.config.settings.meta_app_secret", None)
+    monkeypatch.setattr("app.config.settings.platform_owner_email", None)
+
+    login_url = (
+        "https://www.facebook.com/dialog/oauth?client_id=ig-byo-app"
+        "&config_id=1072257259206126&display=popup&response_type=code"
+    )
+    response = client.post(
+        "/api/social-accounts/instagram/connect",
+        headers=auth_headers,
+        json={
+            "client_id": "ig-byo-app",
+            "client_secret": "ig-byo-secret-value",
+            "config_id": login_url,
+        },
+    )
+
+    assert response.status_code == 200
+    authorization_url = response.json()["authorization_url"]
+    assert "config_id=1072257259206126" in authorization_url
+    assert "config_id=https" not in authorization_url
+
+
 def test_instagram_callback_saves_account_and_returns_to_application(
     client, auth_headers, db_session, monkeypatch
 ):
