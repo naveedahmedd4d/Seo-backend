@@ -135,11 +135,40 @@ def _normalize_granted_scopes(raw: Any) -> set[str]:
 
 
 def _token_has_organization_post_scope(metadata: dict[str, Any]) -> bool | None:
-    """Return True/False when granted_scope is known; None when unknown (legacy accounts)."""
+    """Return True/False when known; None only when there is no signal either way."""
     granted = _normalize_granted_scopes(metadata.get("granted_scope"))
-    if not granted:
-        return None
-    return bool(granted & _ORG_POST_SCOPES)
+    if granted:
+        return bool(granted & _ORG_POST_SCOPES)
+    if metadata.get("org_scopes_denied") is True:
+        return False
+    warning = str(metadata.get("organizations_warning") or "").lower()
+    if (
+        "w_organization_social" in warning
+        or "community management" in warning
+        or "denied page listing" in warning
+        or "organization posting" in warning
+    ):
+        return False
+    return None
+
+
+def can_post_as_organization(metadata: dict[str, Any]) -> bool:
+    """Whether Company Page publish should be offered / attempted."""
+    scope_ok = _token_has_organization_post_scope(metadata)
+    if scope_ok is True:
+        return True
+    if scope_ok is False:
+        return False
+    # Unknown scope string: only allow when ACL discovery succeeded without a warning.
+    if metadata.get("organizations_warning"):
+        return False
+    orgs = metadata.get("organizations") or []
+    if not isinstance(orgs, list) or not orgs:
+        return False
+    # Manual-only Pages without ACL success are not proof of org posting rights.
+    if all(isinstance(o, dict) and o.get("manual") for o in orgs):
+        return False
+    return True
 
 
 def _linkedin_org_post_error_message(status_code: int, body_text: str) -> str:
@@ -295,6 +324,9 @@ async def fetch_administered_organizations(
                 break
 
     warning = warnings[0] if warnings and not by_id else None
+    # Deduplicate warning text while preserving first ACL denial signal.
+    if warnings and not by_id:
+        warning = warnings[0]
     return sorted(by_id.values(), key=lambda item: item["name"].lower()), warning
 
 
@@ -605,11 +637,16 @@ async def save_linkedin_account_from_code(
         "granted_scope": granted_scope,
     }
     if granted_scope and not (_normalize_granted_scopes(granted_scope) & _ORG_POST_SCOPES):
+        metadata["org_scopes_denied"] = True
         metadata["organizations_warning"] = (
             (discovery_warning + " " if discovery_warning else "")
             + "Token is missing w_organization_social — Company Page posts will fail until "
             "Community Management API is approved on the app and LinkedIn is reconnected."
         ).strip()
+    elif discovery_warning and "Community Management" in discovery_warning:
+        metadata["org_scopes_denied"] = True
+    elif _normalize_granted_scopes(granted_scope) & _ORG_POST_SCOPES:
+        metadata["org_scopes_denied"] = False
 
     return upsert_social_account_tokens(
         db,
@@ -642,6 +679,9 @@ def set_default_linkedin_organization(
         person_name = metadata.get("name") or account.account_label or "LinkedIn"
         account.account_label = str(person_name)
         return update_social_account_metadata(db, account, metadata)
+
+    if not can_post_as_organization(metadata):
+        raise ValueError(_ORG_PERMISSIONS_HINT)
 
     org_id = organization_id_from_urn(organization_id)
     match = next(
@@ -685,14 +725,50 @@ async def refresh_linkedin_organizations(
                         "manual": True,
                     }
                 )
+    # Prefer a real Page name over "Page 123" / bare numeric id when lookup works.
+    for idx, org in enumerate(organizations):
+        if not isinstance(org, dict) or not org.get("id"):
+            continue
+        org_id = str(org["id"])
+        name = str(org.get("name") or "").strip()
+        if name and name != org_id and name.lower() != f"page {org_id}":
+            continue
+        try:
+            resolved = await resolve_organization_by_vanity_or_id(
+                access_token, organization_id=org_id
+            )
+            resolved_name = str(resolved.get("name") or "").strip()
+            if resolved_name and resolved_name != org_id:
+                organizations[idx] = {**org, "name": resolved_name}
+        except Exception:
+            logger.debug("LinkedIn Page name refresh skipped for %s", org_id, exc_info=True)
     metadata["organizations"] = organizations
     metadata["organizations_warning"] = warning
+    if warning and (
+        "Community Management" in warning
+        or "w_organization_social" in warning
+        or "organization posting" in warning.lower()
+    ):
+        metadata["org_scopes_denied"] = True
+    elif organizations and not warning:
+        # Successful ACL listing is a strong signal org scopes work.
+        metadata["org_scopes_denied"] = False
+    # Legacy connects with no granted_scope: treat ACL denial as missing org scopes.
+    if not metadata.get("granted_scope") and warning:
+        metadata["org_scopes_denied"] = True
     default_id = metadata.get("default_organization_id")
     if default_id and not any(str(o.get("id")) == str(default_id) for o in organizations):
         # Previously selected Page is gone — fall back to personal profile.
         metadata["default_organization_id"] = None
         metadata["default_organization_name"] = None
         metadata["post_as"] = "person"
+    if metadata.get("post_as") == "organization" and not can_post_as_organization(metadata):
+        # Do not keep a broken Company Page default when scopes are missing.
+        metadata["post_as"] = "person"
+        metadata["default_organization_id"] = None
+        metadata["default_organization_name"] = None
+        person_name = metadata.get("name") or account.account_label or "LinkedIn"
+        account.account_label = str(person_name)
     update_social_account_metadata(db, account, metadata)
     return organizations, warning
 
@@ -724,17 +800,24 @@ async def add_linkedin_organization(
     ]
     next_orgs.append(org)
     metadata["organizations"] = next_orgs
-    metadata["organizations_warning"] = None
-    # Keep personal profile available; default destination becomes the new Page
-    # but post_as can still be switched back to person anytime.
-    metadata["post_as"] = "organization"
-    metadata["default_organization_id"] = org["id"]
-    metadata["default_organization_name"] = org["name"]
-    person_name = str(metadata.get("name") or "").strip()
-    page_name = str(org.get("name") or org["id"]).strip()
-    account.account_label = (
-        f"{person_name} · {page_name}" if person_name and page_name else page_name or person_name
-    )
+    # Adding a Page by slug proves lookup, not org posting rights.
+    if can_post_as_organization(metadata):
+        metadata["organizations_warning"] = None
+        metadata["post_as"] = "organization"
+        metadata["default_organization_id"] = org["id"]
+        metadata["default_organization_name"] = org["name"]
+        person_name = str(metadata.get("name") or "").strip()
+        page_name = str(org.get("name") or org["id"]).strip()
+        account.account_label = (
+            f"{person_name} · {page_name}" if person_name and page_name else page_name or person_name
+        )
+    else:
+        metadata["organizations_warning"] = _ORG_PERMISSIONS_HINT
+        metadata["org_scopes_denied"] = True
+        # Keep personal as the publish default until Community Management scopes exist.
+        metadata["post_as"] = "person"
+        metadata["default_organization_id"] = None
+        metadata["default_organization_name"] = None
     updated = update_social_account_metadata(db, account, metadata)
     return updated, org
 
@@ -796,8 +879,7 @@ async def get_valid_linkedin_access_token(
     )
 
     if author_urn.startswith("urn:li:organization:"):
-        has_org_scope = _token_has_organization_post_scope(metadata)
-        if has_org_scope is False:
+        if not can_post_as_organization(metadata):
             raise ValueError(_ORG_PERMISSIONS_HINT)
 
     if account.token_expires_at:
@@ -811,6 +893,12 @@ async def get_valid_linkedin_access_token(
                 refreshed_meta = dict(metadata)
                 if token_payload.get("scope"):
                     refreshed_meta["granted_scope"] = token_payload.get("scope")
+                    granted = _normalize_granted_scopes(token_payload.get("scope"))
+                    if granted & _ORG_POST_SCOPES:
+                        refreshed_meta["org_scopes_denied"] = False
+                    elif granted:
+                        refreshed_meta["org_scopes_denied"] = True
+                        refreshed_meta["organizations_warning"] = _ORG_PERMISSIONS_HINT
                 upsert_social_account_tokens(
                     db,
                     user_id,
@@ -821,6 +909,11 @@ async def get_valid_linkedin_access_token(
                     account_label=account.account_label,
                     metadata=refreshed_meta,
                 )
+                # Re-check after refresh in case scopes were updated.
+                if author_urn.startswith("urn:li:organization:") and not can_post_as_organization(
+                    refreshed_meta
+                ):
+                    raise ValueError(_ORG_PERMISSIONS_HINT)
                 return token_payload["access_token"], author_urn
 
     return get_decrypted_access_token(account), author_urn

@@ -1,7 +1,10 @@
 """LinkedIn Company Page author resolution helpers."""
 
 from app.services.linkedin_service import (
+    _ORG_PERMISSIONS_HINT,
     _parse_linkedin_company_input,
+    _token_has_organization_post_scope,
+    can_post_as_organization,
     organization_id_from_urn,
     organization_urn_from_id,
     resolve_linkedin_author_urn,
@@ -71,3 +74,48 @@ def test_linkedin_publish_targets_supports_both():
     assert _linkedin_publish_targets(
         {"organization_id": "145495764", "organization_ids": ["person"]}
     ) == ["person", "145495764"]
+
+
+def test_token_scope_true_when_w_organization_social_granted():
+    assert (
+        _token_has_organization_post_scope(
+            {"granted_scope": "openid w_member_social w_organization_social"}
+        )
+        is True
+    )
+
+
+def test_token_scope_false_for_legacy_warning_without_granted_scope():
+    assert (
+        _token_has_organization_post_scope(
+            {
+                "granted_scope": None,
+                "organizations_warning": "LinkedIn denied Page listing (needs Community Management API).",
+            }
+        )
+        is False
+    )
+    assert (
+        _token_has_organization_post_scope({"org_scopes_denied": True, "granted_scope": None})
+        is False
+    )
+
+
+def test_can_post_as_organization_blocks_manual_only_pages():
+    metadata = {
+        "granted_scope": None,
+        "organizations": [{"id": "145495764", "name": "Page 145495764", "manual": True}],
+        "organizations_warning": _ORG_PERMISSIONS_HINT,
+        "org_scopes_denied": True,
+    }
+    assert can_post_as_organization(metadata) is False
+
+
+def test_can_post_as_organization_allows_acl_discovered_pages():
+    metadata = {
+        "granted_scope": "w_member_social w_organization_social rw_organization_admin",
+        "organizations": [{"id": "145495764", "name": "Webkit Solutions"}],
+        "organizations_warning": None,
+        "org_scopes_denied": False,
+    }
+    assert can_post_as_organization(metadata) is True

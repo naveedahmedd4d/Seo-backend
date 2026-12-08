@@ -242,6 +242,8 @@ class LinkedInOrganizationsResponse(BaseModel):
     default_organization_id: Optional[str] = None
     post_as: str = "person"
     warning: Optional[str] = None
+    # False when Community Management / w_organization_social is missing.
+    can_post_as_organization: bool = False
 
 
 class LinkedInOrganizationUpdateRequest(BaseModel):

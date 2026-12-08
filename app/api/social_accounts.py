@@ -1541,6 +1541,8 @@ async def linkedin_organizations(
                 detail=str(exc),
             ) from exc
 
+    from app.services.linkedin_service import can_post_as_organization
+
     organizations = [
         LinkedInOrganizationItem(id=str(o["id"]), name=str(o.get("name") or o["id"]))
         for o in organizations_raw
@@ -1548,13 +1550,16 @@ async def linkedin_organizations(
     ]
     post_as = str(metadata.get("post_as") or "person")
     default_id = metadata.get("default_organization_id")
-    if post_as == "person":
+    can_org = can_post_as_organization(metadata)
+    if post_as == "person" or not can_org:
         default_id = None
+        post_as = "person" if not can_org else post_as
     return LinkedInOrganizationsResponse(
         organizations=organizations,
         default_organization_id=str(default_id) if default_id else None,
         post_as=post_as if post_as in ("person", "organization") else "person",
         warning=str(warning) if warning else None,
+        can_post_as_organization=can_org,
     )
 
 
@@ -1604,6 +1609,8 @@ async def linkedin_add_organization(
             detail=str(exc),
         ) from exc
 
+    from app.services.linkedin_service import can_post_as_organization
+
     metadata = get_account_metadata(updated)
     organizations_raw = metadata.get("organizations") or []
     organizations = [
@@ -1611,12 +1618,15 @@ async def linkedin_add_organization(
         for o in organizations_raw
         if isinstance(o, dict) and o.get("id")
     ]
+    can_org = can_post_as_organization(metadata)
+    warning = metadata.get("organizations_warning")
     return LinkedInOrganizationsResponse(
         organizations=organizations,
         default_organization_id=str(metadata.get("default_organization_id") or "")
         or None,
-        post_as=str(metadata.get("post_as") or "organization"),
-        warning=None,
+        post_as=str(metadata.get("post_as") or "person"),
+        warning=str(warning) if warning else None,
+        can_post_as_organization=can_org,
     )
 
 
