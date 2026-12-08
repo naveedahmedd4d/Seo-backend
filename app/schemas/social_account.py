@@ -73,6 +73,13 @@ class FacebookConnectRequest(BaseModel):
     client_secret: Optional[str] = None
 
 
+class YouTubeConnectRequest(BaseModel):
+    """Optional BYO Google OAuth client. Empty body uses platform GOOGLE_CLIENT_*."""
+
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+
+
 class InstagramConnectRequest(BaseModel):
     """BYO Meta App ID/secret + Facebook Login for Business config_id (Unified Login)."""
 

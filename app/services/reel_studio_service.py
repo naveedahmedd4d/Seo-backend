@@ -1,0 +1,331 @@
+"""Client + helpers for Reel Studio video generation."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import logging
+import socket
+from dataclasses import dataclass
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.models.user import User
+from app.models.user_llm_settings import UserLlmSettings
+from app.services.http_ssl import httpx_verify, with_ssl_retry
+from app.services.llm_settings_service import get_or_create_settings, resolve_api_key_optional
+from app.services.platform_owner import is_platform_owner
+from app.services.wordpress_service import decrypt_api_key
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_REEL_API_BASE_URL = "https://reel-studio-gamma-two.vercel.app/api/v1"
+SIGNATURE_HEADER = "X-ReelStudio-Signature"
+
+
+class ReelStudioError(Exception):
+    """Raised when Reel Studio credentials or API calls fail."""
+
+
+@dataclass(frozen=True)
+class ReelStudioCredentials:
+    api_key: str
+    agency_id: str
+    base_url: str
+
+
+def _ip_is_public(ip: ipaddress._BaseAddress) -> bool:
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _hostname_allowed(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    try:
+        return _ip_is_public(ipaddress.ip_address(host))
+    except ValueError:
+        return True
+
+
+def assert_public_base_url(base_url: str) -> None:
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    if not host or not _hostname_allowed(host):
+        raise ReelStudioError("Reel Studio base URL host is not allowed")
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ReelStudioError("Reel Studio base URL host could not be resolved") from exc
+    if not infos:
+        raise ReelStudioError("Reel Studio base URL host could not be resolved")
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError as exc:
+            raise ReelStudioError("Reel Studio base URL resolved to an invalid address") from exc
+        if not _ip_is_public(ip):
+            raise ReelStudioError("Reel Studio base URL resolved to a private address")
+
+
+def normalize_base_url(raw: Optional[str]) -> str:
+    value = (raw or "").strip().rstrip("/")
+    if not value:
+        return DEFAULT_REEL_API_BASE_URL
+    if not value.startswith(("http://", "https://")):
+        value = f"https://{value}"
+    parsed = urlparse(value)
+    if not parsed.netloc:
+        raise ValueError("Enter a valid Reel Studio base URL")
+    host = (parsed.hostname or "").strip().lower()
+    if not _hostname_allowed(host):
+        raise ValueError("Reel Studio base URL host is not allowed")
+    # Accept either origin or full /api/v1 path
+    path = (parsed.path or "").rstrip("/")
+    if path.endswith("/api/v1"):
+        return f"{parsed.scheme}://{parsed.netloc}{path}"
+    if path in ("", "/"):
+        return f"{parsed.scheme}://{parsed.netloc}/api/v1"
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def normalize_website_url(raw: Optional[str]) -> Optional[str]:
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not value.startswith(("http://", "https://")):
+        value = f"https://{value}"
+    return value[:1024]
+
+
+def resolve_reel_credentials(db: Session, user: User) -> ReelStudioCredentials:
+    row = get_or_create_settings(db, user.id)
+    api_key = resolve_api_key_optional(db, user, "reel")
+    if not api_key:
+        raise ReelStudioError("Add your Reel Studio API key in Settings → Automation")
+
+    owner = is_platform_owner(user)
+    agency_id = (getattr(row, "reel_agency_id", None) or "").strip()
+    if not agency_id and owner:
+        agency_id = (getattr(settings, "reel_agency_id", None) or "").strip()
+    if not agency_id:
+        raise ReelStudioError("Add your Reel Studio Agency ID in Settings → Automation")
+
+    raw_base = getattr(row, "reel_api_base_url", None)
+    if not raw_base and owner:
+        raw_base = getattr(settings, "reel_api_base_url", None)
+    try:
+        base_url = normalize_base_url(raw_base)
+    except ValueError as exc:
+        raise ReelStudioError(str(exc)) from exc
+
+    return ReelStudioCredentials(api_key=api_key, agency_id=agency_id, base_url=base_url)
+
+
+def is_reel_configured(db: Session, user: User) -> bool:
+    try:
+        resolve_reel_credentials(db, user)
+        return True
+    except ReelStudioError:
+        return False
+
+
+def signature_secret_from_api_key(api_key: str) -> str:
+    """HMAC key = SHA256 hex digest of the API key (per Reel Studio docs)."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+def build_callback_signature(raw_body: bytes, api_key: str) -> str:
+    secret = signature_secret_from_api_key(api_key)
+    digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def verify_callback_signature(raw_body: bytes, header_value: Optional[str], api_key: str) -> bool:
+    if not header_value or not api_key:
+        return False
+    expected = build_callback_signature(raw_body, api_key)
+    provided = header_value.strip()
+    if provided.startswith("sha256="):
+        return hmac.compare_digest(expected, provided)
+    # Allow bare hex for resilience
+    bare = expected.removeprefix("sha256=")
+    return hmac.compare_digest(bare, provided)
+
+
+def _auth_headers(api_key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+
+async def list_forms(credentials: ReelStudioCredentials) -> dict[str, Any]:
+    assert_public_base_url(credentials.base_url)
+    url = f"{credentials.base_url}/agencies/{credentials.agency_id}/forms"
+
+    async def _get() -> httpx.Response:
+        async with httpx.AsyncClient(timeout=45.0, verify=httpx_verify()) as client:
+            return await client.get(url, headers=_auth_headers(credentials.api_key))
+
+    response = await with_ssl_retry(_get)
+    if response.status_code >= 400:
+        logger.error("Reel Studio list forms failed: %s", response.text[:500])
+        raise ReelStudioError(
+            f"Reel Studio forms request failed ({response.status_code})"
+        )
+    data = response.json()
+    return data if isinstance(data, dict) else {"forms": data}
+
+
+async def create_video(
+    credentials: ReelStudioCredentials,
+    *,
+    design: dict[str, Any],
+    callback_url: str,
+    website_url: str,
+) -> dict[str, Any]:
+    assert_public_base_url(credentials.base_url)
+    url = f"{credentials.base_url}/videos"
+    payload = {
+        "agencyId": credentials.agency_id,
+        "design": design,
+        "callbackUrl": callback_url,
+        "websiteUrl": website_url,
+    }
+
+    async def _post() -> httpx.Response:
+        async with httpx.AsyncClient(timeout=60.0, verify=httpx_verify()) as client:
+            return await client.post(
+                url,
+                headers=_auth_headers(credentials.api_key),
+                json=payload,
+            )
+
+    response = await with_ssl_retry(_post)
+    if response.status_code not in (200, 201, 202):
+        logger.error("Reel Studio create video failed: %s", response.text[:800])
+        detail = response.text[:300]
+        raise ReelStudioError(
+            f"Reel Studio could not start the video ({response.status_code}): {detail}"
+        )
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ReelStudioError("Unexpected Reel Studio create response")
+    return data
+
+
+async def get_video(credentials: ReelStudioCredentials, video_id: str) -> dict[str, Any]:
+    assert_public_base_url(credentials.base_url)
+    url = f"{credentials.base_url}/videos/{video_id}"
+
+    async def _get() -> httpx.Response:
+        async with httpx.AsyncClient(timeout=45.0, verify=httpx_verify()) as client:
+            return await client.get(url, headers=_auth_headers(credentials.api_key))
+
+    response = await with_ssl_retry(_get)
+    if response.status_code >= 400:
+        logger.error("Reel Studio get video failed: %s", response.text[:500])
+        raise ReelStudioError(f"Reel Studio status request failed ({response.status_code})")
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ReelStudioError("Unexpected Reel Studio status response")
+    return data
+
+
+def extract_forms_design(forms_payload: dict[str, Any]) -> dict[str, Any]:
+    """Pick a usable design object from agency forms response."""
+    if isinstance(forms_payload.get("design"), dict):
+        return dict(forms_payload["design"])
+
+    forms = forms_payload.get("forms") or forms_payload.get("items") or forms_payload.get("data")
+    if isinstance(forms, dict) and isinstance(forms.get("design"), dict):
+        return dict(forms["design"])
+    if isinstance(forms, list):
+        for item in forms:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("design"), dict):
+                return dict(item["design"])
+            # Some APIs nest defaults at the top level of each form
+            if any(k in item for k in ("brand", "scenes", "template", "voice")):
+                return dict(item)
+    # Whole payload may already be a design
+    if any(k in forms_payload for k in ("brand", "scenes", "template", "voice")):
+        return {k: v for k, v in forms_payload.items() if k not in ("forms", "items", "data")}
+    return {}
+
+
+def merge_brand_into_design(
+    design: dict[str, Any],
+    *,
+    website_url: str,
+    title: str,
+    brief: str,
+    brand_draft: Optional[dict[str, Any]] = None,
+    duration_seconds: Optional[int] = None,
+) -> dict[str, Any]:
+    """Enrich agency design defaults with website branding + title/brief."""
+    merged = dict(design or {})
+    brand = dict(merged.get("brand") or {}) if isinstance(merged.get("brand"), dict) else {}
+    draft = brand_draft or {}
+
+    if draft.get("name_suggestion"):
+        brand.setdefault("name", draft["name_suggestion"])
+    if draft.get("brand_voice"):
+        brand["voice"] = draft["brand_voice"]
+        merged["voice"] = draft["brand_voice"]
+    if draft.get("cta_url"):
+        brand["websiteUrl"] = draft["cta_url"]
+        brand["ctaUrl"] = draft["cta_url"]
+    brand["websiteUrl"] = brand.get("websiteUrl") or website_url
+    brand["ctaUrl"] = brand.get("ctaUrl") or website_url
+    if draft.get("audience"):
+        brand["audience"] = draft["audience"]
+    if draft.get("offer"):
+        brand["offer"] = draft["offer"]
+
+    merged["brand"] = brand
+    merged["websiteUrl"] = website_url
+    if title:
+        merged["title"] = title[:200]
+        merged["headline"] = title[:120]
+    if brief:
+        merged["brief"] = brief[:4000]
+        merged["script"] = brief[:4000]
+        if draft.get("brief") and not merged.get("description"):
+            merged["description"] = draft["brief"]
+    if duration_seconds and duration_seconds > 0:
+        merged["durationSeconds"] = int(duration_seconds)
+        merged["duration"] = int(duration_seconds)
+    return merged
+
+
+def callback_url_for_api() -> str:
+    base = (settings.api_public_url or "").rstrip("/")
+    if not base:
+        raise ReelStudioError("API_PUBLIC_URL is required for Reel Studio webhooks")
+    return f"{base}/api/webhooks/reel-studio"
+
+
+def find_api_key_for_user(db: Session, user_id: int) -> Optional[str]:
+    row = db.query(UserLlmSettings).filter(UserLlmSettings.user_id == user_id).first()
+    if row and row.reel_api_key:
+        try:
+            return decrypt_api_key(row.reel_api_key)
+        except Exception:
+            pass
+    platform = (getattr(settings, "reel_api_key", None) or "").strip()
+    return platform or None

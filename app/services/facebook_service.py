@@ -239,6 +239,56 @@ async def publish_page_multi_photo(
     return await graph_post(f"{page_id}/feed", page_access_token, data=data)
 
 
+async def publish_page_reel_or_video(
+    page_access_token: str,
+    *,
+    page_id: str,
+    video_url: str,
+    description: str,
+) -> dict[str, Any]:
+    """Publish a public video URL to a Facebook Page (Reels when supported, else Page video)."""
+    if not video_url or not str(video_url).startswith(("http://", "https://")):
+        raise ValueError("A public video URL is required for Facebook video posts")
+
+    # Prefer the Reels start endpoint; fall back to classic Page videos with file_url.
+    try:
+        started = await graph_post(
+            f"{page_id}/video_reels",
+            page_access_token,
+            data={
+                "upload_phase": "start",
+                "file_url": video_url,
+            },
+        )
+        video_id = started.get("video_id") or started.get("id")
+        if video_id:
+            finished = await graph_post(
+                f"{page_id}/video_reels",
+                page_access_token,
+                data={
+                    "upload_phase": "finish",
+                    "video_id": str(video_id),
+                    "video_state": "PUBLISHED",
+                    "description": description[:63206],
+                },
+            )
+            if not finished.get("id") and video_id:
+                finished = {**finished, "id": str(video_id)}
+            return finished
+    except Exception as exc:
+        logger.info("Facebook Reels upload unavailable for page %s: %s", page_id, exc)
+
+    return await graph_post(
+        f"{page_id}/videos",
+        page_access_token,
+        data={
+            "file_url": video_url,
+            "description": description[:63206],
+            "published": "true",
+        },
+    )
+
+
 def set_default_page(db: Session, account: SocialAccount, page_id: str, page_name: str) -> SocialAccount:
     metadata = get_account_metadata(account)
     metadata["default_page_id"] = page_id

@@ -36,6 +36,10 @@ class UserLlmSettings(Base):
     # Custom Image Search (Blog Booster-compatible) for social post images
     custom_image_search_api_key = Column(Text, nullable=True)
     custom_image_search_base_url = Column(Text, nullable=True)
+    # Reel Studio (video generation)
+    reel_api_key = Column(Text, nullable=True)  # Fernet-encrypted
+    reel_agency_id = Column(Text, nullable=True)
+    reel_api_base_url = Column(Text, nullable=True)
     tavily_api_key = Column(Text, nullable=True)
     mangools_api_token = Column(Text, nullable=True)
     apify_api_key = Column(Text, nullable=True)

@@ -75,6 +75,7 @@ from app.models.weekly_content import (
 )
 from app.models.claude_routine import ClaudeRoutineJob
 from app.models.social_campaign import CampaignLead, CampaignSlot, SocialCampaign
+from app.models.reel_video import ReelVideo
 
 __all__ = [
     "User",
@@ -149,5 +150,6 @@ __all__ = [
     "SocialCampaign",
     "CampaignSlot",
     "CampaignLead",
+    "ReelVideo",
 ]
 

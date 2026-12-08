@@ -163,6 +163,10 @@ def get_instagram_redirect_uri(request: Optional["Request"] = None) -> str:
     return get_platform_redirect_uri("instagram", request)
 
 
+def get_youtube_redirect_uri(request: Optional["Request"] = None) -> str:
+    return get_platform_redirect_uri("youtube", request)
+
+
 def _is_placeholder(value: Optional[str], placeholders: frozenset[str]) -> bool:
     if not value or not value.strip():
         return True
@@ -246,7 +250,7 @@ def upsert_user_platform_app(
         validation_error = validate_pinterest_app_credentials(client_id, client_secret)
     elif platform == "x":
         validation_error = validate_x_app_credentials(client_id, client_secret)
-    elif platform in {"blogger", "gsc", "tumblr", "wordpress_com"}:
+    elif platform in {"blogger", "gsc", "tumblr", "wordpress_com", "youtube"}:
         validation_error = validate_oauth_app_credentials(client_id, client_secret)
     elif platform == "instagram":
         # client_id may be packed as "app_id#config_id" for Unified Login —
@@ -357,6 +361,36 @@ def get_blogger_app_credentials(
         client_secret=decrypt_api_key(row.client_secret),
         redirect_uri=redirect_uri or get_blogger_redirect_uri(),
     )
+
+
+def get_youtube_app_credentials(
+    db: Session,
+    user_id: int,
+    *,
+    redirect_uri: Optional[str] = None,
+) -> Optional[OAuthAppCredentials]:
+    """Prefer per-user YouTube OAuth app; fall back to platform Google client."""
+    from app.config import settings
+
+    resolved_redirect_uri = redirect_uri or get_youtube_redirect_uri()
+    row = get_user_platform_app(db, user_id, "youtube")
+    if row:
+        return OAuthAppCredentials(
+            client_id=row.client_id,
+            client_secret=decrypt_api_key(row.client_secret),
+            redirect_uri=resolved_redirect_uri,
+        )
+    if settings.google_client_id and settings.google_client_secret:
+        return OAuthAppCredentials(
+            client_id=settings.google_client_id,
+            client_secret=settings.google_client_secret,
+            redirect_uri=resolved_redirect_uri,
+        )
+    return None
+
+
+def user_has_youtube_app(db: Session, user_id: int) -> bool:
+    return get_youtube_app_credentials(db, user_id) is not None
 
 
 def get_tumblr_app_credentials(

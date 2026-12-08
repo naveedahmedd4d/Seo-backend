@@ -37,6 +37,7 @@ ApiKeyProvider = Literal[
     "blog_fallback_groq",
     "serpapi",
     "unsplash",
+    "reel",
     "tavily",
     "mangools",
     "apify",
@@ -137,6 +138,13 @@ class LlmSettingsResponse(BaseModel):
     custom_image_search_api_key_hint: Optional[str] = None
     custom_image_search_base_url: Optional[str] = None
 
+    reel_configured: bool = False
+    reel_api_key_configured: bool = False
+    reel_api_key_hint: Optional[str] = None
+    reel_agency_id: Optional[str] = None
+    reel_api_base_url: Optional[str] = None
+    reel_platform_available: bool = False
+
     tavily_configured: bool = False
     tavily_hint: Optional[str] = None
     tavily_platform_available: bool = False
@@ -177,6 +185,9 @@ class LlmSettingsUpdateRequest(BaseModel):
     unsplash_api_key: Optional[str] = None
     custom_image_search_api_key: Optional[str] = None
     custom_image_search_base_url: Optional[str] = None
+    reel_api_key: Optional[str] = None
+    reel_agency_id: Optional[str] = None
+    reel_api_base_url: Optional[str] = None
     tavily_api_key: Optional[str] = None
     mangools_api_token: Optional[str] = None
     apify_api_key: Optional[str] = None
@@ -195,6 +206,7 @@ class LlmSettingsUpdateRequest(BaseModel):
     clear_serpapi_api_key: bool = False
     clear_unsplash_api_key: bool = False
     clear_custom_image_search: bool = False
+    clear_reel: bool = False
     clear_tavily_api_key: bool = False
     clear_mangools_api_token: bool = False
     clear_apify_api_key: bool = False

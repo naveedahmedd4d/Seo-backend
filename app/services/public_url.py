@@ -35,6 +35,7 @@ def build_oauth_redirect_uri(platform: str, request: Optional[Request] = None) -
         "linkedin": settings.linkedin_redirect_uri,
         "facebook": settings.facebook_redirect_uri,
         "instagram": settings.instagram_redirect_uri,
+        "youtube": settings.youtube_redirect_uri,
     }
     override = env_map.get(platform)
     if override:

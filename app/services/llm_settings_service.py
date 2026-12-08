@@ -39,6 +39,7 @@ ApiKeyProvider = Literal[
     "blog_fallback_groq",
     "serpapi",
     "unsplash",
+    "reel",
     "tavily",
     "mangools",
     "apify",
@@ -81,6 +82,7 @@ _PROVIDER_LABELS = {
     "blog_fallback_groq": "Blog fallback Groq",
     "serpapi": "SerpAPI",
     "unsplash": "Unsplash",
+    "reel": "Reel Studio",
     "tavily": "Tavily",
     "mangools": "Mangools",
     "apify": "Apify",
@@ -98,6 +100,7 @@ _ROW_ATTR = {
     "blog_fallback_groq": "blog_fallback_groq_api_key",
     "serpapi": "serpapi_api_key",
     "unsplash": "unsplash_api_key",
+    "reel": "reel_api_key",
     "tavily": "tavily_api_key",
     "mangools": "mangools_api_token",
     "apify": "apify_api_key",
@@ -245,6 +248,7 @@ def _platform_env_key(provider: ApiKeyProvider) -> Optional[str]:
         or settings.trending_fallback_groq_api_key,
         "serpapi": settings.serpapi_key,
         "unsplash": getattr(settings, "unsplash_access_key", None),
+        "reel": getattr(settings, "reel_api_key", None),
         "tavily": settings.tavily_api_key,
         "mangools": settings.mangools_api_token,
         "apify": settings.apify_api_key,
@@ -373,6 +377,22 @@ def to_public_response(
         custom_image_search_base_url=(
             getattr(row, "custom_image_search_base_url", None) or None
         ),
+        reel_configured=_is_reel_row_ready(row)
+        or (owner and _platform_reel_ready()),
+        reel_api_key_configured=bool(getattr(row, "reel_api_key", None))
+        or (owner and bool(_platform_env_key("reel"))),
+        reel_api_key_hint=_mask_hint(getattr(row, "reel_api_key", None))
+        or (_plain_key_hint(_platform_env_key("reel")) if owner else None),
+        reel_agency_id=(
+            (getattr(row, "reel_agency_id", None) or None)
+            or ((getattr(settings, "reel_agency_id", None) or None) if owner else None)
+        ),
+        reel_api_base_url=(
+            getattr(row, "reel_api_base_url", None)
+            or ((getattr(settings, "reel_api_base_url", None) or None) if owner else None)
+        ),
+        reel_platform_available=owner
+        and (platform_flag("reel") or bool(getattr(settings, "reel_agency_id", None))),
         tavily_configured=bool(row.tavily_api_key),
         tavily_hint=_mask_hint(row.tavily_api_key),
         tavily_platform_available=platform_flag("tavily"),
@@ -425,6 +445,28 @@ def _is_custom_image_search_row_ready(row: UserLlmSettings) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _plain_key_hint(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    if len(value) <= 4:
+        return value
+    return value[-4:]
+
+
+def _is_reel_row_ready(row: UserLlmSettings) -> bool:
+    if not _decrypt_user_key(getattr(row, "reel_api_key", None)):
+        return False
+    agency = (getattr(row, "reel_agency_id", None) or "").strip()
+    return bool(agency)
+
+
+def _platform_reel_ready() -> bool:
+    return bool(_platform_env_key("reel") and (getattr(settings, "reel_agency_id", None) or "").strip())
 
 
 def _platform_claude_llm_ready() -> bool:
@@ -505,6 +547,9 @@ def upsert_settings(
     unsplash_api_key: Optional[str] = None,
     custom_image_search_api_key: Optional[str] = None,
     custom_image_search_base_url: Optional[str] = None,
+    reel_api_key: Optional[str] = None,
+    reel_agency_id: Optional[str] = None,
+    reel_api_base_url: Optional[str] = None,
     tavily_api_key: Optional[str] = None,
     mangools_api_token: Optional[str] = None,
     apify_api_key: Optional[str] = None,
@@ -522,6 +567,7 @@ def upsert_settings(
     clear_serpapi_api_key: bool = False,
     clear_unsplash_api_key: bool = False,
     clear_custom_image_search: bool = False,
+    clear_reel: bool = False,
     clear_tavily_api_key: bool = False,
     clear_mangools_api_token: bool = False,
     clear_apify_api_key: bool = False,
@@ -623,6 +669,23 @@ def upsert_settings(
                 row.custom_image_search_base_url = normalize_base_url(cleaned_base)
             else:
                 row.custom_image_search_base_url = None
+    if clear_reel:
+        row.reel_api_key = None
+        row.reel_agency_id = None
+        row.reel_api_base_url = None
+    else:
+        _apply_key_field(row, "reel_api_key", value=reel_api_key, clear=False)
+        if reel_agency_id is not None:
+            cleaned_agency = reel_agency_id.strip()
+            row.reel_agency_id = cleaned_agency or None
+        if reel_api_base_url is not None:
+            cleaned_base = reel_api_base_url.strip()
+            if cleaned_base:
+                from app.services.reel_studio_service import normalize_base_url
+
+                row.reel_api_base_url = normalize_base_url(cleaned_base)
+            else:
+                row.reel_api_base_url = None
     _apply_key_field(row, "tavily_api_key", value=tavily_api_key, clear=clear_tavily_api_key)
     _apply_key_field(row, "mangools_api_token", value=mangools_api_token, clear=clear_mangools_api_token)
     _apply_key_field(row, "apify_api_key", value=apify_api_key, clear=clear_apify_api_key)

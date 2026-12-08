@@ -58,6 +58,7 @@ from app.schemas.social_account import (
     WordPressComSiteItem,
     WordPressComSitesResponse,
     WordPressComSiteUpdateRequest,
+    YouTubeConnectRequest,
 )
 from app.services.auth_service import (
     create_oauth_state_token,
@@ -71,6 +72,11 @@ from app.services.blogger_service import (
     save_blogger_account_from_code,
     set_default_blog,
     start_blogger_oauth_pkce,
+)
+from app.services.youtube_service import (
+    build_authorization_url as build_youtube_authorization_url,
+    save_youtube_account_from_code,
+    start_youtube_oauth_pkce,
 )
 from app.services.bluesky_service import save_bluesky_account_from_credentials
 from app.services.devto_service import save_devto_account_from_api_key
@@ -138,6 +144,8 @@ from app.services.social_platform_app_service import (
     delete_user_platform_app,
     get_blogger_app_credentials,
     get_blogger_redirect_uri,
+    get_youtube_app_credentials,
+    get_youtube_redirect_uri,
     get_facebook_app_credentials,
     get_facebook_redirect_uri,
     get_instagram_app_credentials,
@@ -159,6 +167,7 @@ from app.services.social_platform_app_service import (
     get_x_redirect_uri,
     upsert_user_platform_app,
     user_has_blogger_app,
+    user_has_youtube_app,
     user_has_facebook_app,
     user_has_instagram_app,
     user_has_linkedin_app,
@@ -887,6 +896,119 @@ async def blogger_set_default_blog(
         str(match.get("name") or "Blog"),
     )
     return _account_to_response(updated)
+
+
+# --- YouTube ---
+
+
+@router.get("/youtube/setup", response_model=OAuthSetupResponse)
+async def youtube_setup(
+    http_request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    app_row = get_user_platform_app(db, current_user.id, "youtube")
+    has_creds = user_has_youtube_app(db, current_user.id)
+    platform_google = bool(settings.google_client_id and settings.google_client_secret)
+    return OAuthSetupResponse(
+        redirect_uri=get_youtube_redirect_uri(http_request),
+        has_app_credentials=has_creds,
+        client_id=app_row.client_id if app_row else (settings.google_client_id if platform_google else None),
+        developer_portal_url="https://console.cloud.google.com/apis/credentials",
+        credentials_source=(
+            "user"
+            if app_row
+            else ("environment" if platform_google else None)
+        ),
+        credentials_editable=not platform_google or bool(app_row),
+        can_clear_credentials=bool(app_row),
+    )
+
+
+@router.post("/youtube/connect", response_model=SocialAccountConnectResponse)
+async def youtube_connect(
+    http_request: Request,
+    request: YouTubeConnectRequest = YouTubeConnectRequest(),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    redirect_uri = get_youtube_redirect_uri(http_request)
+
+    if request.client_id and request.client_secret and not (
+        settings.google_client_id and settings.google_client_secret
+    ):
+        try:
+            upsert_user_platform_app(
+                db,
+                current_user.id,
+                "youtube",
+                request.client_id,
+                request.client_secret,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    credentials = get_youtube_app_credentials(
+        db, current_user.id, redirect_uri=redirect_uri
+    )
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "YouTube is not configured. Enter a Google OAuth client ID and secret, "
+                "or ask an administrator to set GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET."
+            ),
+        )
+
+    code_verifier, code_challenge = start_youtube_oauth_pkce()
+    state = create_oauth_state_token(
+        current_user,
+        "youtube",
+        extra={"code_verifier": code_verifier},
+    )
+    return SocialAccountConnectResponse(
+        authorization_url=build_youtube_authorization_url(
+            credentials,
+            state,
+            code_challenge=code_challenge,
+        )
+    )
+
+
+@router.get("/youtube/callback")
+async def youtube_callback(
+    http_request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    if error:
+        return _oauth_callback_redirect("youtube", error=error)
+    if not code or not state:
+        return _oauth_callback_redirect("youtube", error="missing_code")
+
+    user_payload, extra = decode_oauth_state(state, "youtube")
+    if not user_payload:
+        return _oauth_callback_redirect("youtube", error="invalid_state")
+
+    code_verifier = (extra or {}).get("code_verifier")
+    if not code_verifier:
+        return _oauth_callback_redirect("youtube", error="missing_pkce_verifier")
+
+    user = get_user_from_oauth_state(state, db, "youtube")
+    if not user:
+        return _oauth_callback_redirect("youtube", error="invalid_state")
+
+    redirect_uri = get_youtube_redirect_uri(http_request)
+    try:
+        await save_youtube_account_from_code(
+            db, user.id, code, str(code_verifier), redirect_uri=redirect_uri
+        )
+    except Exception as exc:
+        return _oauth_callback_redirect("youtube", error=str(exc))
+
+    return _oauth_callback_redirect("youtube")
 
 
 # --- Telegra.ph ---

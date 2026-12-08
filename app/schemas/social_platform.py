@@ -5,7 +5,7 @@ from pydantic import BaseModel
 SocialPlatformCategory = Literal["social", "article", "community", "messaging", "bookmark"]
 SocialPlatformAuthType = Literal["oauth2", "api_key", "webhook", "none"]
 SocialPlatformStatus = Literal["coming_soon", "active", "deprecated"]
-SocialPlatformContentType = Literal["image_card", "link", "article"]
+SocialPlatformContentType = Literal["image_card", "link", "article", "video"]
 
 
 class SocialPlatformResponse(BaseModel):

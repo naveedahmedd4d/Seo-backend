@@ -5,7 +5,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.config import settings
 from app.database import engine, Base
-from app.api import auth, wordpress, trending, reddit_trends, research, images, blog, social_post, social_platforms, social_accounts, ai_humanizer, search_console, authority, settings_llm, settings_blog, website_audit, bot_automation, content_analytics, google_analytics, weekly_content, news_topics, webhooks_claude_routine, campaigns
+from app.api import auth, wordpress, trending, reddit_trends, research, images, blog, social_post, social_platforms, social_accounts, ai_humanizer, search_console, authority, settings_llm, settings_blog, website_audit, bot_automation, content_analytics, google_analytics, weekly_content, news_topics, webhooks_claude_routine, webhooks_reel_studio, campaigns, reels
 from app.middleware import (
     http_exception_handler,
     validation_exception_handler,
@@ -64,8 +64,14 @@ app.include_router(google_analytics.router, prefix="/api/google-analytics", tags
 app.include_router(weekly_content.router, prefix="/api/weekly-content", tags=["weekly-content"])
 app.include_router(news_topics.router, prefix="/api/news-topics", tags=["news-topics"])
 app.include_router(campaigns.router, prefix="/api/campaigns", tags=["campaigns"])
+app.include_router(reels.router, prefix="/api/reels", tags=["reels"])
 app.include_router(
     webhooks_claude_routine.router,
+    prefix="/api/webhooks",
+    tags=["webhooks"],
+)
+app.include_router(
+    webhooks_reel_studio.router,
     prefix="/api/webhooks",
     tags=["webhooks"],
 )

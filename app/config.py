@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     serpapi_key: Optional[str] = None
     # Unsplash Access Key (Client-ID) for free licensed stock photos
     unsplash_access_key: Optional[str] = None
+    # Reel Studio (platform fallbacks; users normally save keys in Settings)
+    reel_api_key: Optional[str] = None
+    reel_agency_id: Optional[str] = None
+    reel_api_base_url: Optional[str] = None
+    # YouTube OAuth redirect override (defaults to API_PUBLIC_URL + callback path)
+    youtube_redirect_uri: Optional[str] = None
     mangools_api_token: Optional[str] = None
     tavily_api_key: Optional[str] = None
     # OpenRouter: used exclusively for blog generation when configured.

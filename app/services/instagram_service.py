@@ -408,6 +408,44 @@ async def _wait_for_container(get, container_id: str, access_token: str, *, atte
         await asyncio.sleep(2)
 
 
+async def publish_instagram_reel(
+    ig_user_id: str,
+    access_token: str,
+    *,
+    video_url: str,
+    caption: str,
+    api_source: str = "instagram",
+) -> dict[str, Any]:
+    """Publish a public MP4 URL as an Instagram Reel."""
+    if not video_url or not str(video_url).startswith(("http://", "https://")):
+        raise ValueError("A public video URL is required for Instagram Reels")
+
+    post = instagram_graph_post if api_source == "instagram" else graph_post
+    get = instagram_graph_get if api_source == "instagram" else graph_get
+
+    container = await post(
+        f"{ig_user_id}/media",
+        access_token,
+        data={
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption[:2200],
+            "share_to_feed": "true",
+        },
+    )
+    creation_id = container.get("id")
+    if not creation_id:
+        raise ValueError("Instagram Reel container creation failed")
+
+    # Reels processing is slower than still images
+    await _wait_for_container(get, str(creation_id), access_token, attempts=40)
+    return await post(
+        f"{ig_user_id}/media_publish",
+        access_token,
+        data={"creation_id": creation_id},
+    )
+
+
 async def publish_instagram_carousel_post(
     ig_user_id: str,
     access_token: str,
