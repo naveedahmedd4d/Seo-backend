@@ -60,10 +60,14 @@ def _slot_response(slot: CampaignSlot) -> SlotResponse:
     data.platforms = list(slot.platforms or [])
     urls: list[str] = []
     reel_id = svc.reel_id_from_media(slot.media)
+    from app.services.social_media_storage import media_exists
+
     for name in slot.media or []:
         if str(name).startswith(svc.REEL_MEDIA_PREFIX):
             continue
         try:
+            if not media_exists(str(name)):
+                continue
             urls.append(public_image_url(name))
         except Exception:
             continue

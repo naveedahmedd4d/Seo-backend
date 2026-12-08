@@ -703,11 +703,19 @@ async def upload_social_post_image(
 @router.get("/media/{filename}")
 async def get_social_post_media(filename: str):
     """Public image endpoint for external platforms (e.g. Pinterest) to fetch uploaded PNGs."""
+    from app.services.social_media_storage import load_media_bytes
+    from fastapi.responses import Response
+
     try:
+        # Prefer path (and rehydrate from Postgres onto disk when needed).
         path = resolve_media_path(filename)
+        return FileResponse(path, media_type="image/png")
     except FileNotFoundError:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
-    return FileResponse(path, media_type="image/png")
+        try:
+            data = load_media_bytes(filename)
+        except FileNotFoundError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
+        return Response(content=data, media_type="image/png")
 
 
 @router.post("/publish", response_model=SocialPostPublishResponse, deprecated=True)
