@@ -81,7 +81,7 @@ class CampaignSlot(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     scheduled_at = Column(DateTime(timezone=True), nullable=False)  # UTC
     platforms = Column(JSON, nullable=False, default=list)
-    # graphic | carousel
+    # graphic | carousel | reel
     format = Column(String(24), nullable=False, server_default="graphic")
     # awareness | engagement | conversion
     stage = Column(String(24), nullable=False, server_default="awareness")

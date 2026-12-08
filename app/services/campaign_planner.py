@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 GOALS = ("followers", "leads")
 STAGES = ("awareness", "engagement", "conversion")
-FORMATS = ("graphic", "carousel")
+FORMATS = ("graphic", "carousel", "reel")
 CAMPAIGN_PLATFORMS = ("facebook", "instagram")
 
 MAX_CAMPAIGN_DAYS = 92
@@ -180,18 +180,29 @@ def assign_stages(count: int, goal: str) -> list[str]:
     return [stage for _pos, _order, stage in placed]
 
 
-def assign_formats(stages: list[str]) -> list[str]:
+def assign_formats(stages: list[str], *, include_reels: bool = True) -> list[str]:
+    """Assign graphic / carousel / reel. When include_reels, sprinkle reels into awareness + engagement."""
     formats: list[str] = []
     awareness_seen = 0
+    engagement_seen = 0
     conversion_seen = 0
     for stage in stages:
         if stage == "engagement":
-            formats.append("carousel")
+            if include_reels and engagement_seen % 3 == 1:
+                formats.append("reel")
+            else:
+                formats.append("carousel")
+            engagement_seen += 1
         elif stage == "conversion":
             formats.append("carousel" if conversion_seen % 2 == 1 else "graphic")
             conversion_seen += 1
         else:
-            formats.append("carousel" if awareness_seen % 4 == 3 else "graphic")
+            if include_reels and awareness_seen % 3 == 2:
+                formats.append("reel")
+            elif awareness_seen % 4 == 3:
+                formats.append("carousel")
+            else:
+                formats.append("graphic")
             awareness_seen += 1
     return formats
 
@@ -205,6 +216,7 @@ def plan_slots(
     tz_name: str,
     goal: str,
     now: Optional[datetime] = None,
+    include_reels: bool = True,
 ) -> list[PlannedSlot]:
     times = build_schedule_times(
         start_date=start_date,
@@ -215,7 +227,7 @@ def plan_slots(
         now=now,
     )
     stages = assign_stages(len(times), goal)
-    formats = assign_formats(stages)
+    formats = assign_formats(stages, include_reels=include_reels)
     zone = resolve_zone(tz_name)
     return [
         PlannedSlot(
@@ -495,6 +507,8 @@ def fallback_post_content(
             {"headline": "Keep it simple", "body": "Consistency beats perfection."},
             {"headline": "Your next step", "body": cta},
         ]
+    elif format == "reel":
+        slides = [{"headline": hook or topic, "body": topic}]
     else:
         slides = [{"headline": hook or topic, "body": topic}]
     caption = "\n\n".join(part for part in [hook, topic, cta] if part)
@@ -520,14 +534,23 @@ async def generate_post_content(
     hook: str,
     cta: str,
 ) -> dict[str, Any]:
-    """Caption, hashtags and slide copy for one post."""
+    """Caption, hashtags and slide copy for one post (or reel brief)."""
     fallback = fallback_post_content(format=format, topic=topic, hook=hook, cta=cta)
-    slide_rule = (
-        f"Exactly {CAROUSEL_SLIDES} slides: slide 1 is the hook as a cover, slides 2-4 deliver one point each,"
-        " the last slide is the call to action."
-        if format == "carousel"
-        else "Exactly 1 slide: the graphic's headline and a one-line supporting text."
-    )
+    if format == "reel":
+        slide_rule = (
+            "Exactly 1 slide used as the short-video brief: headline is the spoken hook "
+            "(at most 8 words), body is what the reel should show (at most 40 words)."
+        )
+        system = "You write high-performing Instagram Reels / Facebook Reels / YouTube Shorts. Return only JSON."
+    elif format == "carousel":
+        slide_rule = (
+            f"Exactly {CAROUSEL_SLIDES} slides: slide 1 is the hook as a cover, slides 2-4 deliver one point each,"
+            " the last slide is the call to action."
+        )
+        system = "You write high-performing Facebook and Instagram posts. Return only JSON."
+    else:
+        slide_rule = "Exactly 1 slide: the graphic's headline and a one-line supporting text."
+        system = "You write high-performing Facebook and Instagram posts. Return only JSON."
     prompt = f"""{_brief_block(brief)}
 
 Write one {format} post for the {stage} stage.
@@ -537,8 +560,8 @@ Hook: {hook}
 Call to action: {cta}
 
 {slide_rule}
-- Slide headline: at most 8 words. Slide body: at most 25 words.
-- Caption: opens with the hook, 60-150 words, short paragraphs, ends with the call to action. No hashtags in the caption.
+- Slide headline: at most 8 words. Slide body: at most 25 words{" (40 for reels)" if format == "reel" else ""}.
+- Caption: opens with the hook, {"40-90" if format == "reel" else "60-150"} words, short paragraphs, ends with the call to action. No hashtags in the caption.
 - 5 to 10 relevant hashtags without the # sign.
 - Never invent statistics, prices, or customer names.
 
@@ -546,7 +569,7 @@ Return JSON: {{"caption": "...", "hashtags": ["..."], "slides": [{{"headline": "
     data = await _generate_json(
         prompt,
         max_tokens=1500,
-        system="You write high-performing Facebook and Instagram posts. Return only JSON.",
+        system=system,
     )
     if not data:
         return fallback

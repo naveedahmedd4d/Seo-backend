@@ -121,7 +121,20 @@ def test_followers_goal_is_awareness_heavy():
 
 def test_engagement_posts_are_carousels():
     stages = ["engagement", "awareness", "conversion", "conversion"]
-    assert planner.assign_formats(stages) == ["carousel", "graphic", "graphic", "carousel"]
+    assert planner.assign_formats(stages, include_reels=False) == [
+        "carousel",
+        "graphic",
+        "graphic",
+        "carousel",
+    ]
+
+
+def test_assign_formats_mixes_reels_when_enabled():
+    stages = ["engagement", "engagement", "engagement", "awareness", "awareness", "awareness"]
+    formats = planner.assign_formats(stages, include_reels=True)
+    assert "reel" in formats
+    assert "carousel" in formats
+    assert formats.count("reel") >= 1
 
 
 @pytest.mark.asyncio

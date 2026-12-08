@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Goal = Literal["followers", "leads"]
 Stage = Literal["awareness", "engagement", "conversion"]
-Format = Literal["graphic", "carousel"]
+Format = Literal["graphic", "carousel", "reel"]
 Platform = Literal["facebook", "instagram"]
 
 
@@ -51,6 +51,7 @@ class CampaignCreate(BaseModel):
     posts_per_week: int = Field(default=5, ge=1, le=14)
     posting_times: Optional[list[str]] = None
     require_review: bool = True
+    include_reels: bool = True
 
 
 class LeadPageSettings(BaseModel):

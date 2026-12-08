@@ -386,6 +386,7 @@ async def create_campaign(db: Session, user: User, data: dict[str, Any], *, now:
         raise CampaignError(f"Posts per week must be between 1 and {planner.MAX_POSTS_PER_WEEK}")
     try:
         posting_times = planner.normalize_posting_times(data.get("posting_times"))
+        include_reels = bool(data.get("include_reels", True))
         slots = planner.plan_slots(
             start_date=start_date,
             end_date=end_date,
@@ -394,6 +395,7 @@ async def create_campaign(db: Session, user: User, data: dict[str, Any], *, now:
             tz_name=tz_name,
             goal=goal,
             now=now,
+            include_reels=include_reels,
         )
     except ValueError as exc:
         raise CampaignError(str(exc)) from exc
@@ -561,7 +563,7 @@ def update_slot(db: Session, slot: CampaignSlot, data: dict[str, Any], *, now: O
         slot.scheduled_at = when
     if data.get("format") is not None:
         if data["format"] not in planner.FORMATS:
-            raise CampaignError("Format must be graphic or carousel")
+            raise CampaignError("Format must be graphic, carousel, or reel")
         content_changed = content_changed or data["format"] != slot.format
         slot.format = data["format"]
     if data.get("stage") is not None:
@@ -777,8 +779,32 @@ async def _render_slot_media(db: Session, slot: CampaignSlot, user: User) -> lis
     return media
 
 
+REEL_MEDIA_PREFIX = "reel:"
+
+
+def reel_id_from_media(media: Any) -> Optional[str]:
+    if not isinstance(media, list):
+        return None
+    for item in media:
+        text = str(item or "")
+        if text.startswith(REEL_MEDIA_PREFIX):
+            rid = text[len(REEL_MEDIA_PREFIX) :].strip()
+            if rid:
+                return rid
+    return None
+
+
+def _campaign_website_url(campaign: SocialCampaign) -> Optional[str]:
+    sources = campaign.strategy.get("sources") if isinstance(campaign.strategy, dict) else None
+    if isinstance(sources, dict):
+        url = (sources.get("website_url") or "").strip()
+        if url:
+            return url
+    return (campaign.cta_url or "").strip() or None
+
+
 async def prepare_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
-    """Write the caption + slides and render one image per slide."""
+    """Write caption/slides; render graphics or start a Reel Studio job."""
     campaign = slot.campaign
     user = db.query(User).filter(User.id == slot.user_id).first()
     if not user:
@@ -805,8 +831,11 @@ async def prepare_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
             slot.caption = slot.caption or content["caption"]
             slot.hashtags = slot.hashtags or content["hashtags"]
             slot.slides = slot.slides or content["slides"]
-        slot.media = await _render_slot_media(db, slot, user)
-        slot.status = "needs_review" if campaign.require_review else "ready"
+        if slot.format == "reel":
+            await _prepare_reel_slot(db, slot, user, campaign)
+        else:
+            slot.media = await _render_slot_media(db, slot, user)
+            slot.status = "needs_review" if campaign.require_review else "ready"
     except Exception as exc:
         logger.exception("Campaign slot %s content generation failed", slot.id)
         slot.status = "failed"
@@ -816,12 +845,141 @@ async def prepare_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
     return slot
 
 
+async def _prepare_reel_slot(
+    db: Session,
+    slot: CampaignSlot,
+    user: User,
+    campaign: SocialCampaign,
+) -> None:
+    """Start or refresh a Reel Studio video for this slot."""
+    from app.models.reel_video import ReelVideo
+    from app.services.reel_studio_service import (
+        ReelStudioError,
+        callback_url_for_api,
+        create_video,
+        extract_forms_design,
+        get_video,
+        list_forms,
+        merge_brand_into_design,
+        merge_manual_and_auto_tags,
+        normalize_tags,
+        resolve_reel_credentials,
+        suggest_reel_tags,
+    )
+
+    existing_id = reel_id_from_media(slot.media)
+    if existing_id:
+        job = (
+            db.query(ReelVideo)
+            .filter(ReelVideo.id == existing_id, ReelVideo.user_id == user.id)
+            .first()
+        )
+        if job and job.status == "done" and job.video_url:
+            slot.status = "needs_review" if campaign.require_review else "ready"
+            return
+        if job and job.status in {"failed", "expired"}:
+            # Drop the dead job reference and create a fresh reel below.
+            slot.media = None
+            existing_id = None
+            job = None
+        if job:
+            try:
+                credentials = resolve_reel_credentials(db, user)
+                remote = await get_video(credentials, job.id)
+            except ReelStudioError as exc:
+                raise CampaignError(str(exc)) from exc
+            status_raw = str(remote.get("status") or remote.get("state") or "").lower()
+            output = remote.get("output") if isinstance(remote.get("output"), dict) else {}
+            video_url = (
+                remote.get("videoUrl")
+                or remote.get("video_url")
+                or output.get("videoUrl")
+                or output.get("video_url")
+            )
+            if status_raw in {"done", "finished", "completed", "complete", "success", "succeeded"} and video_url:
+                job.status = "done"
+                job.video_url = str(video_url)
+                db.add(job)
+                slot.status = "needs_review" if campaign.require_review else "ready"
+                return
+            if status_raw in {"failed", "error", "errored", "expired"}:
+                job.status = "failed" if status_raw != "expired" else "expired"
+                job.error = str(remote.get("error") or remote.get("message") or "Reel failed")[:2000]
+                db.add(job)
+                raise CampaignError(job.error)
+            slot.status = "generating"
+            return
+
+    website_url = _campaign_website_url(campaign)
+    if not website_url:
+        raise CampaignError("Add a website URL to the campaign before generating reels")
+
+    title = (slot.hook or slot.topic or campaign.name or "Campaign reel").strip()[:200]
+    brief_text = "\n".join(
+        part for part in [slot.topic or "", slot.cta or "", (slot.slides or [{}])[0].get("body") or ""] if part
+    ).strip()[:2000]
+    try:
+        credentials = resolve_reel_credentials(db, user)
+        forms_payload = await list_forms(credentials)
+        design = extract_forms_design(forms_payload)
+    except ReelStudioError as exc:
+        raise CampaignError(str(exc)) from exc
+
+    brand_name = campaign.name
+    auto_tags = await _with_llm(
+        db,
+        user.id,
+        lambda: suggest_reel_tags(title, brief_text, brand_name),
+    )
+    merged_tags = merge_manual_and_auto_tags(slot.hashtags, auto_tags)
+    if merged_tags and not slot.hashtags:
+        slot.hashtags = merged_tags
+    design = merge_brand_into_design(
+        design,
+        website_url=website_url,
+        title=title,
+        brief=brief_text or (slot.caption or ""),
+        brand_draft={
+            "name_suggestion": brand_name,
+            "brand_voice": campaign.brand_voice,
+            "audience": campaign.audience,
+            "cta_url": campaign.cta_url or website_url,
+            "offer": campaign.offer,
+        },
+        tags=normalize_tags(merged_tags),
+        duration_seconds=20,
+    )
+    created = await create_video(
+        credentials,
+        design=design,
+        callback_url=callback_url_for_api(),
+        website_url=website_url,
+    )
+    video_id = str(created.get("id") or created.get("videoId") or "").strip()
+    if not video_id:
+        raise CampaignError("Reel Studio did not return a video id")
+    job = ReelVideo(
+        id=video_id,
+        user_id=user.id,
+        agency_id=credentials.agency_id,
+        website_url=website_url,
+        title=title,
+        status="queued",
+        design=design,
+    )
+    db.add(job)
+    slot.media = [f"{REEL_MEDIA_PREFIX}{video_id}"]
+    slot.status = "generating"
+
+
 async def regenerate_slot_graphic(db: Session, slot: CampaignSlot) -> CampaignSlot:
     """Re-render PNGs from existing slide text. Keeps caption, slides, and hashtags.
 
     Previously published posts always return to needs_review so cron cannot
     auto-repost; the user can approve and publish again after checking the graphic.
     """
+    if slot.format == "reel":
+        raise CampaignError("Reels use Reel Studio — generate the slot again instead of regenerating a graphic")
     if slot.status in ("generating", "publishing", "skipped"):
         raise CampaignError(f"A {slot.status} post cannot regenerate its graphic")
     if not slot.slides:
@@ -1138,6 +1296,79 @@ async def _publish_carousel_instagram(db: Session, user_id: int, *, caption: str
         return SocialPostPublishResultItem(platform="instagram", success=False, error=str(exc))
 
 
+async def _publish_reel_slot(
+    db: Session,
+    slot: CampaignSlot,
+    campaign: SocialCampaign,
+) -> CampaignSlot:
+    """Publish a finished campaign reel to the slot's Facebook / Instagram accounts."""
+    from app.models.reel_video import ReelVideo
+    from app.services.reel_publish_service import publish_reel_video
+
+    user = db.query(User).filter(User.id == slot.user_id).first()
+    if not user:
+        raise CampaignError("User not found")
+    reel_id = reel_id_from_media(slot.media)
+    if not reel_id:
+        slot.status = "failed"
+        slot.error_message = "This reel has no video job yet. Generate it first."
+        db.commit()
+        db.refresh(slot)
+        return slot
+    job = (
+        db.query(ReelVideo)
+        .filter(ReelVideo.id == reel_id, ReelVideo.user_id == user.id)
+        .first()
+    )
+    if not job or job.status != "done" or not job.video_url:
+        slot.status = "failed"
+        slot.error_message = "Reel video is not ready yet"
+        db.commit()
+        db.refresh(slot)
+        return slot
+
+    platforms = [
+        p
+        for p in (slot.platforms or campaign.platforms or [])
+        if p in ("facebook", "instagram", "youtube")
+    ]
+    try:
+        results = await publish_reel_video(
+            db,
+            user,
+            job,
+            platforms=platforms,
+            caption=build_caption(campaign, slot, platforms[0] if platforms else "instagram"),
+            tags=list(slot.hashtags or []),
+        )
+        slot.publish_results = results
+        successes = [r for r in results if r.get("ok")]
+        if successes:
+            slot.status = "published"
+            slot.published_at = datetime.now(timezone.utc)
+            failures = [r for r in results if not r.get("ok")]
+            slot.error_message = (
+                "; ".join(f"{r.get('platform')}: {r.get('error')}" for r in failures)[:2000]
+                if failures
+                else None
+            )
+            if campaign.status == "scheduled":
+                campaign.status = "running"
+        else:
+            slot.status = "failed"
+            slot.error_message = (
+                "; ".join(f"{r.get('platform')}: {r.get('error')}" for r in results)[:2000]
+                or "No platforms to publish to"
+            )
+    except Exception as exc:
+        logger.exception("Campaign reel slot %s publish failed", slot.id)
+        slot.status = "failed"
+        slot.error_message = str(exc)[:2000]
+    db.commit()
+    db.refresh(slot)
+    return slot
+
+
 async def publish_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
     """Publish a ready post. Claims the row first so two ticks never post twice."""
     from app.services.social_post_copy_service import PublishCopyContext
@@ -1155,9 +1386,12 @@ async def publish_slot(db: Session, slot: CampaignSlot) -> CampaignSlot:
         raise CampaignError(f"This post is {slot.status} and cannot be published now")
     campaign = slot.campaign
 
+    if slot.format == "reel":
+        return await _publish_reel_slot(db, slot, campaign)
+
     results: list[SocialPostPublishResultItem] = []
     try:
-        if not slot.media:
+        if not slot.media or reel_id_from_media(slot.media):
             raise CampaignError("This post has no images yet. Generate it first.")
         urls, blobs = _media_payload(slot)
         first_headline = (slot.slides or [{}])[0].get("headline") or slot.topic or campaign.name
@@ -1290,8 +1524,21 @@ async def run_due(db: Session, *, now: Optional[datetime] = None) -> dict[str, i
         .limit(MAX_PREPARE_PER_TICK)
         .all()
     )
+    # Resume in-flight reel renders (status stays generating until Reel Studio finishes).
+    to_refresh_reels = (
+        db.query(CampaignSlot)
+        .filter(
+            CampaignSlot.campaign_id.in_(active),
+            CampaignSlot.status == "generating",
+            CampaignSlot.format == "reel",
+            CampaignSlot.scheduled_at <= now + PREPARE_AHEAD,
+        )
+        .order_by(CampaignSlot.scheduled_at)
+        .limit(MAX_PREPARE_PER_TICK)
+        .all()
+    )
     prepared = 0
-    for slot in to_prepare:
+    for slot in [*to_prepare, *to_refresh_reels]:
         await prepare_slot(db, slot)
         prepared += 1
 

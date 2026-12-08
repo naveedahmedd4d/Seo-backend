@@ -50,18 +50,29 @@ def _not_found(exc: Exception) -> HTTPException:
 
 
 def _slot_response(slot: CampaignSlot) -> SlotResponse:
+    from app.models.reel_video import ReelVideo
     from app.services.social_media_storage import public_image_url
+    from sqlalchemy.orm import object_session
 
     data = SlotResponse.model_validate(slot)
     data.scheduled_at = svc.as_utc(slot.scheduled_at)
     data.published_at = svc.as_utc(slot.published_at)
     data.platforms = list(slot.platforms or [])
-    urls = []
+    urls: list[str] = []
+    reel_id = svc.reel_id_from_media(slot.media)
     for name in slot.media or []:
+        if str(name).startswith(svc.REEL_MEDIA_PREFIX):
+            continue
         try:
             urls.append(public_image_url(name))
         except Exception:
             continue
+    if reel_id:
+        session = object_session(slot)
+        if session is not None:
+            job = session.query(ReelVideo).filter(ReelVideo.id == reel_id).first()
+            if job and job.video_url:
+                urls.append(job.video_url)
     data.media_urls = urls
     return data
 
