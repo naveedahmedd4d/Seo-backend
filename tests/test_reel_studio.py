@@ -89,7 +89,7 @@ def test_callback_signature_roundtrip():
 
 def test_merge_brand_into_design_includes_website():
     design = merge_brand_into_design(
-        {"brand": {"name": "Acme"}},
+        {"brand": "Acme", "voice": {"style": "clean"}},
         website_url="https://acme.test",
         title="Launch day",
         brief="Say hello",
@@ -97,10 +97,26 @@ def test_merge_brand_into_design_includes_website():
         duration_seconds=20,
     )
     assert design["websiteUrl"] == "https://acme.test"
-    assert design["brand"]["websiteUrl"] == "https://acme.test/offer"
+    assert design["brand"] == "Acme"
+    assert isinstance(design["brand"], str)
+    assert design["ctaUrl"] == "https://acme.test/offer"
     assert design["title"] == "Launch day"
     assert design["durationSeconds"] == 20
-    assert design["voice"] == "bold"
+    assert isinstance(design["voice"], dict)
+    assert design["voice"]["style"] == "clean"
+    assert design["voice"]["tone"] == "bold"
+
+
+def test_merge_coerces_wrong_brand_voice_types():
+    design = merge_brand_into_design(
+        {"brand": {"name": "Wrapped"}, "voice": "friendly"},
+        website_url="https://example.com",
+        title="Hi",
+        brief="",
+        brand_draft={"name_suggestion": "Example Co"},
+    )
+    assert design["brand"] == "Wrapped"
+    assert design["voice"] == {"tone": "friendly", "description": "friendly"}
 
 
 def test_webhook_updates_job(client, db_session, auth_headers):

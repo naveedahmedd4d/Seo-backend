@@ -268,6 +268,27 @@ def extract_forms_design(forms_payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _brand_as_string(value: Any, *, fallback: str = "") -> str:
+    """Reel Studio expects design.brand as a string (brand name), not an object."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:200]
+    if isinstance(value, dict):
+        for key in ("name", "brand", "label", "title"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()[:200]
+    return (fallback or "").strip()[:200]
+
+
+def _voice_as_object(value: Any) -> dict[str, Any]:
+    """Reel Studio expects design.voice as an object, not a plain string."""
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip():
+        return {"tone": value.strip()[:255], "description": value.strip()[:1000]}
+    return {}
+
+
 def merge_brand_into_design(
     design: dict[str, Any],
     *,
@@ -277,28 +298,45 @@ def merge_brand_into_design(
     brand_draft: Optional[dict[str, Any]] = None,
     duration_seconds: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Enrich agency design defaults with website branding + title/brief."""
+    """Enrich agency design defaults with website branding + title/brief.
+
+    Reel Studio validates:
+    - design.brand: string
+    - design.voice: object
+    """
     merged = dict(design or {})
-    brand = dict(merged.get("brand") or {}) if isinstance(merged.get("brand"), dict) else {}
     draft = brand_draft or {}
 
-    if draft.get("name_suggestion"):
-        brand.setdefault("name", draft["name_suggestion"])
-    if draft.get("brand_voice"):
-        brand["voice"] = draft["brand_voice"]
-        merged["voice"] = draft["brand_voice"]
-    if draft.get("cta_url"):
-        brand["websiteUrl"] = draft["cta_url"]
-        brand["ctaUrl"] = draft["cta_url"]
-    brand["websiteUrl"] = brand.get("websiteUrl") or website_url
-    brand["ctaUrl"] = brand.get("ctaUrl") or website_url
-    if draft.get("audience"):
-        brand["audience"] = draft["audience"]
-    if draft.get("offer"):
-        brand["offer"] = draft["offer"]
+    host_fallback = (urlparse(website_url).hostname or website_url).removeprefix("www.")
+    brand_name = _brand_as_string(
+        merged.get("brand"),
+        fallback=_brand_as_string(draft.get("name_suggestion"), fallback=host_fallback),
+    )
+    merged["brand"] = brand_name
 
-    merged["brand"] = brand
+    voice = _voice_as_object(merged.get("voice"))
+    if draft.get("brand_voice"):
+        tone = str(draft["brand_voice"]).strip()[:255]
+        if tone:
+            voice.setdefault("tone", tone)
+            voice.setdefault("description", tone)
+    if draft.get("audience"):
+        voice.setdefault("audience", str(draft["audience"]).strip()[:500])
+    if voice:
+        merged["voice"] = voice
+    elif "voice" in merged:
+        # Drop invalid string/null voice rather than sending a bad type.
+        merged.pop("voice", None)
+
     merged["websiteUrl"] = website_url
+    cta = (draft.get("cta_url") or website_url or "").strip()
+    if cta:
+        merged["ctaUrl"] = cta[:1024]
+    if draft.get("offer"):
+        merged["offer"] = str(draft["offer"]).strip()[:2000]
+    if draft.get("audience"):
+        merged["audience"] = str(draft["audience"]).strip()[:2000]
+
     if title:
         merged["title"] = title[:200]
         merged["headline"] = title[:120]
@@ -306,7 +344,7 @@ def merge_brand_into_design(
         merged["brief"] = brief[:4000]
         merged["script"] = brief[:4000]
         if draft.get("brief") and not merged.get("description"):
-            merged["description"] = draft["brief"]
+            merged["description"] = str(draft["brief"])[:4000]
     if duration_seconds and duration_seconds > 0:
         merged["durationSeconds"] = int(duration_seconds)
         merged["duration"] = int(duration_seconds)
