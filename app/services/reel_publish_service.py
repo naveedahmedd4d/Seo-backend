@@ -22,8 +22,15 @@ async def publish_reel_video(
     *,
     platforms: list[str],
     caption: Optional[str] = None,
+    tags: Optional[list[str]] = None,
     privacy: str = "public",
 ) -> list[dict[str, Any]]:
+    from app.services.reel_studio_service import (
+        format_caption_with_tags,
+        normalize_tags,
+        tags_from_design,
+    )
+
     if job.status != "done" or not job.video_url:
         raise ValueError("Reel is not ready to publish yet")
 
@@ -35,7 +42,10 @@ async def publish_reel_video(
     if not selected:
         raise ValueError("Pick at least one platform: youtube, instagram, or facebook")
 
-    text = (caption or job.title or "").strip()
+    resolved_tags = normalize_tags(tags) or tags_from_design(
+        job.design if isinstance(job.design, dict) else None
+    )
+    text = format_caption_with_tags(caption or job.title or "", resolved_tags)
     results: list[dict[str, Any]] = []
 
     for platform in selected:
@@ -46,7 +56,13 @@ async def publish_reel_video(
                 result = await _publish_facebook(db, user.id, job.video_url, text)
             else:
                 result = await _publish_youtube(
-                    db, user.id, job.video_url, title=job.title or "Shorts", caption=text, privacy=privacy
+                    db,
+                    user.id,
+                    job.video_url,
+                    title=job.title or "Shorts",
+                    caption=text,
+                    tags=resolved_tags,
+                    privacy=privacy,
                 )
             results.append(result)
         except Exception as exc:
@@ -122,6 +138,7 @@ async def _publish_youtube(
     *,
     title: str,
     caption: str,
+    tags: Optional[list[str]] = None,
     privacy: str,
 ) -> dict[str, Any]:
     from app.services.youtube_service import publish_youtube_short
@@ -132,6 +149,7 @@ async def _publish_youtube(
         video_url=video_url,
         title=title,
         description=caption,
+        tags=tags,
         privacy_status=privacy,
     )
     video_id = str(payload.get("id") or "")

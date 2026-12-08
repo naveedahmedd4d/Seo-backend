@@ -232,8 +232,11 @@ async def publish_youtube_short(
     video_url: str,
     title: str,
     description: str,
+    tags: Optional[list[str]] = None,
     privacy_status: str = "public",
 ) -> dict[str, Any]:
+    from app.services.reel_studio_service import normalize_tags
+
     access_token = await get_valid_youtube_access_token(db, user_id)
     video_bytes, content_type = await _download_video_bytes(video_url)
     if not video_bytes:
@@ -245,12 +248,19 @@ async def publish_youtube_short(
     if "#shorts" not in desc.lower():
         desc = f"{desc}\n\n#Shorts".strip()
 
+    snippet: dict[str, Any] = {
+        "title": snippet_title,
+        "description": desc[:5000],
+        "categoryId": "22",
+    }
+    yt_tags = normalize_tags(tags, limit=15)
+    if "Shorts" not in yt_tags and "shorts" not in {t.lower() for t in yt_tags}:
+        yt_tags = (yt_tags + ["Shorts"])[:15]
+    if yt_tags:
+        snippet["tags"] = yt_tags
+
     metadata = {
-        "snippet": {
-            "title": snippet_title,
-            "description": desc[:5000],
-            "categoryId": "22",
-        },
+        "snippet": snippet,
         "status": {
             "privacyStatus": privacy,
             "selfDeclaredMadeForKids": False,

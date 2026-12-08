@@ -119,6 +119,21 @@ def test_merge_coerces_wrong_brand_voice_types():
     assert design["voice"] == {"tone": "friendly", "description": "friendly"}
 
 
+def test_merge_includes_tags():
+    from app.services.reel_studio_service import format_caption_with_tags, normalize_tags
+
+    design = merge_brand_into_design(
+        {"brand": "Acme"},
+        website_url="https://acme.test",
+        title="Launch",
+        brief="Hi",
+        tags=["#Marketing", "shorts", "marketing"],
+    )
+    assert design["tags"] == ["Marketing", "shorts"]
+    assert normalize_tags("#a, b #a") == ["a", "b"]
+    assert format_caption_with_tags("Hello", ["Launch"]).endswith("#Launch")
+
+
 def test_webhook_updates_job(client, db_session, auth_headers):
     # Create user via auth_headers, then insert job + settings key
     me = client.get("/api/auth/me", headers=auth_headers)

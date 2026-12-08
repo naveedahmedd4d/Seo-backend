@@ -30,8 +30,10 @@ from app.services.reel_studio_service import (
     get_video,
     list_forms,
     merge_brand_into_design,
+    normalize_tags,
     normalize_website_url,
     resolve_reel_credentials,
+    tags_from_design,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,7 @@ def _job_to_response(job: ReelVideo) -> ReelVideoResponse:
             for item in raw
             if isinstance(item, dict)
         ]
+    design = job.design if isinstance(job.design, dict) else None
     return ReelVideoResponse(
         id=job.id,
         status=job.status,
@@ -61,7 +64,8 @@ def _job_to_response(job: ReelVideo) -> ReelVideoResponse:
         agency_id=job.agency_id,
         error=job.error,
         video_url=job.video_url,
-        design=job.design if isinstance(job.design, dict) else None,
+        tags=tags_from_design(design) or None,
+        design=design,
         publish_results=publish_results,
         created_at=job.created_at,
         updated_at=job.updated_at,
@@ -173,6 +177,7 @@ async def generate_reel(
         title=body.title.strip(),
         brief=(body.brief or "").strip(),
         brand_draft=brand_draft,
+        tags=normalize_tags(body.tags),
         duration_seconds=body.duration_seconds,
     )
 
@@ -266,6 +271,9 @@ async def publish_reel(
             job,
             platforms=list(body.platforms),
             caption=body.caption,
+            tags=normalize_tags(body.tags) or tags_from_design(
+                job.design if isinstance(job.design, dict) else None
+            ),
             privacy=body.privacy or "public",
         )
     except ValueError as exc:

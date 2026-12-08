@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import re
 import socket
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -289,6 +290,53 @@ def _voice_as_object(value: Any) -> dict[str, Any]:
     return {}
 
 
+def normalize_tags(values: Any, *, limit: int = 20) -> list[str]:
+    """Normalize hashtags / tags to bare words (no #), deduped, max `limit`."""
+    raw_items: list[Any]
+    if values is None:
+        return []
+    if isinstance(values, str):
+        raw_items = re.split(r"[\s,]+", values)
+    elif isinstance(values, list):
+        raw_items = values
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        tag = re.sub(r"[^\w]", "", str(raw).lstrip("#"))
+        if not tag:
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(tag[:60])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def tags_from_design(design: Optional[dict[str, Any]]) -> list[str]:
+    if not isinstance(design, dict):
+        return []
+    return normalize_tags(design.get("tags") or design.get("hashtags"))
+
+
+def format_caption_with_tags(caption: str, tags: list[str]) -> str:
+    text = (caption or "").strip()
+    cleaned = normalize_tags(tags)
+    if not cleaned:
+        return text
+    tag_line = " ".join(f"#{t}" for t in cleaned)
+    # Avoid duplicating tags already present in the caption body.
+    missing = [t for t in cleaned if f"#{t.lower()}" not in text.lower()]
+    if not missing:
+        return text
+    tag_line = " ".join(f"#{t}" for t in missing)
+    return f"{text}\n\n{tag_line}".strip() if text else tag_line
+
+
 def merge_brand_into_design(
     design: dict[str, Any],
     *,
@@ -296,6 +344,7 @@ def merge_brand_into_design(
     title: str,
     brief: str,
     brand_draft: Optional[dict[str, Any]] = None,
+    tags: Optional[list[str]] = None,
     duration_seconds: Optional[int] = None,
 ) -> dict[str, Any]:
     """Enrich agency design defaults with website branding + title/brief.
@@ -303,6 +352,7 @@ def merge_brand_into_design(
     Reel Studio validates:
     - design.brand: string
     - design.voice: object
+    - design.tags: string[] (when present)
     """
     merged = dict(design or {})
     draft = brand_draft or {}
@@ -327,6 +377,13 @@ def merge_brand_into_design(
     elif "voice" in merged:
         # Drop invalid string/null voice rather than sending a bad type.
         merged.pop("voice", None)
+
+    merged_tags = normalize_tags(tags) or normalize_tags(
+        merged.get("tags") or merged.get("hashtags")
+    )
+    if merged_tags:
+        merged["tags"] = merged_tags
+        merged["hashtags"] = merged_tags
 
     merged["websiteUrl"] = website_url
     cta = (draft.get("cta_url") or website_url or "").strip()
