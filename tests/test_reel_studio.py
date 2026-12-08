@@ -134,6 +134,41 @@ def test_merge_includes_tags():
     assert format_caption_with_tags("Hello", ["Launch"]).endswith("#Launch")
 
 
+def test_manual_and_auto_tag_merge_and_fallback():
+    from app.services.reel_studio_service import (
+        fallback_reel_tags,
+        merge_manual_and_auto_tags,
+    )
+
+    auto = fallback_reel_tags(
+        "Launch day for growth",
+        "Say hello to customers",
+        "Acme Labs",
+    )
+    assert "AcmeLabs" in auto or "Acme" in auto or any("acme" in t.lower() for t in auto)
+    assert "shorts" in [t.lower() for t in auto] or "reels" in [t.lower() for t in auto]
+
+    merged = merge_manual_and_auto_tags(["MyBrand", "custom"], auto, limit=8)
+    assert merged[0] == "MyBrand"
+    assert merged[1] == "custom"
+    assert len(merged) <= 8
+    # Manual tags are kept; auto fills remaining without wiping them.
+    assert "MyBrand" in merged and "custom" in merged
+
+
+@pytest.mark.asyncio
+async def test_suggest_reel_tags_falls_back_without_llm(monkeypatch):
+    from app.services import reel_studio_service as svc
+
+    monkeypatch.setattr(
+        "app.services.openrouter_service.has_usable_llm_key",
+        lambda: False,
+    )
+    tags = await svc.suggest_reel_tags("Summer Sale Tips", "Save more", "Bright Co")
+    assert tags
+    assert all(isinstance(t, str) and t for t in tags)
+
+
 def test_webhook_updates_job(client, db_session, auth_headers):
     # Create user via auth_headers, then insert job + settings key
     me = client.get("/api/auth/me", headers=auth_headers)
@@ -217,6 +252,10 @@ def test_generate_and_publish_happy_path(client, db_session, auth_headers, monke
             ),
         ),
         patch(
+            "app.api.reels.suggest_reel_tags",
+            new=AsyncMock(return_value=["autoOne", "autoTwo", "shorts"]),
+        ),
+        patch(
             "app.api.reels.publish_reel_video",
             new=AsyncMock(
                 return_value=[
@@ -239,12 +278,15 @@ def test_generate_and_publish_happy_path(client, db_session, auth_headers, monke
                 "websiteUrl": "https://acme.test",
                 "title": "Launch",
                 "brief": "Say hi",
+                "tags": ["manualTag"],
             },
         )
         assert generate.status_code == 202, generate.text
         body = generate.json()
         assert body["id"] == "vid_gen_1"
         assert body["website_url"] == "https://acme.test"
+        assert body["tags"][0] == "manualTag"
+        assert "autoOne" in body["tags"]
 
         job = db_session.query(ReelVideo).filter(ReelVideo.id == "vid_gen_1").first()
         assert job is not None

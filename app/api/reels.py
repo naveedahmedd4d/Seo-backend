@@ -30,9 +30,11 @@ from app.services.reel_studio_service import (
     get_video,
     list_forms,
     merge_brand_into_design,
+    merge_manual_and_auto_tags,
     normalize_tags,
     normalize_website_url,
     resolve_reel_credentials,
+    suggest_reel_tags,
     tags_from_design,
 )
 
@@ -171,13 +173,33 @@ async def generate_reel(
     except Exception as exc:
         logger.warning("Reel brand analysis failed: %s", exc)
 
+    title = body.title.strip()
+    brief = (body.brief or "").strip()
+    brand_name = ""
+    if isinstance(brand_draft.get("name_suggestion"), str):
+        brand_name = brand_draft["name_suggestion"].strip()
+    if not brand_name and isinstance(design.get("brand"), str):
+        brand_name = design["brand"].strip()
+    elif not brand_name and isinstance(design.get("brand"), dict):
+        brand_name = str(design["brand"].get("name") or "").strip()
+
+    manual_tags = normalize_tags(body.tags)
+    from app.services.campaign_service import _with_llm
+
+    auto_tags = await _with_llm(
+        db,
+        current_user.id,
+        lambda: suggest_reel_tags(title, brief, brand_name),
+    )
+    merged_tags = merge_manual_and_auto_tags(manual_tags, auto_tags)
+
     design = merge_brand_into_design(
         design,
         website_url=website_url,
-        title=body.title.strip(),
-        brief=(body.brief or "").strip(),
+        title=title,
+        brief=brief,
         brand_draft=brand_draft,
-        tags=normalize_tags(body.tags),
+        tags=merged_tags,
         duration_seconds=body.duration_seconds,
     )
 
@@ -205,7 +227,7 @@ async def generate_reel(
         user_id=current_user.id,
         agency_id=credentials.agency_id,
         website_url=website_url,
-        title=body.title.strip(),
+        title=title,
         status=remote_status or "queued",
         error=error,
         video_url=video_url,

@@ -337,6 +337,136 @@ def format_caption_with_tags(caption: str, tags: list[str]) -> str:
     return f"{text}\n\n{tag_line}".strip() if text else tag_line
 
 
+_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "the",
+    "to",
+    "for",
+    "of",
+    "in",
+    "on",
+    "with",
+    "your",
+    "our",
+    "from",
+    "this",
+    "that",
+    "is",
+    "are",
+    "be",
+    "by",
+    "at",
+    "or",
+    "as",
+    "it",
+    "we",
+    "you",
+    "how",
+    "why",
+    "what",
+    "when",
+}
+
+
+def fallback_reel_tags(
+    title: str,
+    brief: str = "",
+    brand_name: str = "",
+    *,
+    limit: int = 8,
+) -> list[str]:
+    """Tokenize title/brief/brand into clean hashtag candidates when LLM is unavailable."""
+    candidates: list[str] = []
+    if brand_name:
+        brand_tag = re.sub(r"[^\w]", "", brand_name)
+        if brand_tag and len(brand_tag) >= 3:
+            candidates.append(brand_tag)
+    chunks = [title or "", brief or ""]
+    for chunk in chunks:
+        for word in re.findall(r"[A-Za-z0-9]+", chunk):
+            if len(word) < 3:
+                continue
+            if word.lower() in _STOPWORDS:
+                continue
+            candidates.append(word)
+    # Always keep platform tags even when title produces many tokens.
+    content_limit = max(limit - 2, 1)
+    base = normalize_tags(candidates, limit=content_limit)
+    return normalize_tags(base + ["shorts", "reels"], limit=limit)
+
+
+async def suggest_reel_tags(
+    title: str,
+    brief: str = "",
+    brand_name: str = "",
+    *,
+    limit: int = 10,
+) -> list[str]:
+    """LLM-suggested Shorts/Reels hashtags; falls back to title/brand tokens."""
+    fallback = fallback_reel_tags(title, brief, brand_name, limit=limit)
+    prompt = f"""Suggest hashtags for a short-form vertical video (YouTube Shorts / Instagram Reels / Facebook Reels).
+
+Brand: {brand_name or "unknown"}
+Title: {title}
+Brief: {brief or "(none)"}
+
+Rules:
+- Return 5 to {limit} relevant hashtags.
+- No # characters.
+- Prefer specific, searchable tags over generic spam.
+- Never invent brand claims or competitor names.
+
+Return JSON only: {{"tags": ["tagOne", "tagTwo"]}}"""
+    try:
+        from app.services.openrouter_service import generate_content, has_usable_llm_key
+
+        if not has_usable_llm_key():
+            return fallback
+        raw = await generate_content(
+            prompt,
+            max_tokens=400,
+            temperature=0.7,
+            system="You write social video hashtags. Return only JSON.",
+            timeout_seconds=45.0,
+        )
+    except Exception as exc:
+        logger.info("Reel tag suggestion LLM failed: %s", exc)
+        return fallback
+
+    data = None
+    if raw:
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if match:
+            try:
+                import json
+
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = None
+    auto = normalize_tags(
+        (data or {}).get("tags") or (data or {}).get("hashtags"),
+        limit=limit,
+    )
+    return auto or fallback
+
+
+def merge_manual_and_auto_tags(
+    manual: Any,
+    auto: Any,
+    *,
+    limit: int = 20,
+) -> list[str]:
+    """Prefer user tags, then fill remaining slots from auto suggestions."""
+    return normalize_tags(
+        list(normalize_tags(manual, limit=limit)) + list(normalize_tags(auto, limit=limit)),
+        limit=limit,
+    )
+
+
 def merge_brand_into_design(
     design: dict[str, Any],
     *,
