@@ -66,6 +66,18 @@ class OAuthConnectRequest(BaseModel):
     client_secret: str
 
 
+class LinkedInConnectRequest(OAuthConnectRequest):
+    """BYO LinkedIn app credentials.
+
+    scope_mode:
+      - member: Sign In + Share on LinkedIn (personal profile posts)
+      - organization: Sign In + Community Management API (Company Page posts)
+    Do not mix those LinkedIn products on one app — LinkedIn rejects combined scopes.
+    """
+
+    scope_mode: str = "member"
+
+
 class FacebookConnectRequest(BaseModel):
     """Optional BYO Meta app credentials. Empty body uses platform-managed Meta app."""
 

@@ -28,15 +28,16 @@ LINKEDIN_API_BASE = "https://api.linkedin.com"
 # See https://learn.microsoft.com/en-us/linkedin/marketing/versioning
 LINKEDIN_REST_VERSION = "202611"
 
-# w_organization_social: post as a Company Page the member administers.
-# rw_organization_admin: list organization ACLs so we can offer a Page picker.
-# These org scopes only appear on the token when the LinkedIn Developer app has
-# Community Management API (or Advertising API) approved — Share on LinkedIn alone
-# grants w_member_social only. Community Management cannot be mixed with Share on LinkedIn.
-LINKEDIN_SCOPES = (
-    "openid profile email w_member_social w_organization_social "
-    "rw_organization_admin r_organization_admin"
+# LinkedIn Products are exclusive: Share on LinkedIn grants w_member_social;
+# Community Management API grants organization scopes. Requesting both sets in
+# one authorize URL fails with LinkedIn's "Bummer, something went wrong" /
+# unauthorized_scope_error — so we keep the modes separate.
+LINKEDIN_MEMBER_SCOPES = "openid profile email w_member_social"
+LINKEDIN_ORGANIZATION_SCOPES = (
+    "openid profile email w_organization_social rw_organization_admin"
 )
+# Back-compat alias for imports/tests that still refer to LINKEDIN_SCOPES.
+LINKEDIN_SCOPES = LINKEDIN_MEMBER_SCOPES
 _ORG_POST_SCOPES = frozenset({"w_organization_social", "w_organization_social_feed"})
 _ORG_PERMISSIONS_HINT = (
     "Your LinkedIn token is missing organization posting scopes "
@@ -58,13 +59,26 @@ _PAGE_POST_ROLES = frozenset(
 )
 
 
-def build_authorization_url(credentials: OAuthAppCredentials, state: str) -> str:
+def linkedin_scopes_for_mode(scope_mode: str = "member") -> str:
+    """Return OAuth scopes for personal (Share) or Company Page (Community Management)."""
+    mode = (scope_mode or "member").strip().lower()
+    if mode in {"organization", "org", "company", "page"}:
+        return LINKEDIN_ORGANIZATION_SCOPES
+    return LINKEDIN_MEMBER_SCOPES
+
+
+def build_authorization_url(
+    credentials: OAuthAppCredentials,
+    state: str,
+    *,
+    scope_mode: str = "member",
+) -> str:
     params = {
         "response_type": "code",
         "client_id": credentials.client_id,
         "redirect_uri": credentials.redirect_uri,
         "state": state,
-        "scope": LINKEDIN_SCOPES,
+        "scope": linkedin_scopes_for_mode(scope_mode),
     }
     return f"{LINKEDIN_AUTH_URL}?{urlencode(params)}"
 

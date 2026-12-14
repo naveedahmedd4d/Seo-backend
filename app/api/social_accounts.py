@@ -32,6 +32,7 @@ from app.schemas.social_account import (
     MastodonConnectRequest,
     MastodonSetupResponse,
     MetaAdminSetupResponse,
+    LinkedInConnectRequest,
     OAuthConnectRequest,
     OAuthSetupResponse,
     PinterestAppCredentialsRequest,
@@ -1455,7 +1456,7 @@ async def linkedin_setup(
 
 @router.post("/linkedin/connect", response_model=SocialAccountConnectResponse)
 async def linkedin_connect(
-    request: OAuthConnectRequest,
+    request: LinkedInConnectRequest,
     http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -1483,7 +1484,11 @@ async def linkedin_connect(
 
     state = create_oauth_state_token(current_user, "linkedin")
     return SocialAccountConnectResponse(
-        authorization_url=build_linkedin_authorization_url(credentials, state)
+        authorization_url=build_linkedin_authorization_url(
+            credentials,
+            state,
+            scope_mode=request.scope_mode,
+        )
     )
 
 

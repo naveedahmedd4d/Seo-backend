@@ -5,10 +5,20 @@ from app.services.linkedin_service import (
     _parse_linkedin_company_input,
     _token_has_organization_post_scope,
     can_post_as_organization,
+    linkedin_scopes_for_mode,
     organization_id_from_urn,
     organization_urn_from_id,
     resolve_linkedin_author_urn,
 )
+
+
+def test_linkedin_scopes_are_not_mixed():
+    member = linkedin_scopes_for_mode('member')
+    org = linkedin_scopes_for_mode('organization')
+    assert 'w_member_social' in member
+    assert 'w_organization_social' not in member
+    assert 'w_organization_social' in org
+    assert 'w_member_social' not in org
 
 
 def test_organization_urn_helpers():
